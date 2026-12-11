@@ -106,10 +106,56 @@ def swap_in_zip(path, member, new_bytes):
         for info, data in items:
             z.writestr(info, new_bytes if info.filename == member else data)
 
+with zipfile.ZipFile(nem_pkg, "r") as z:
+    orig_post = z.read("scripts/postinstall.sh").decode("utf-8")
+
+vault_pre = """# Preserve OBD BLE pairing & GitHub cloud upload config across APK reinstalls/cert migrations
+PKG=dev.lemoyne.brakeindicator
+SP=/data/data/$PKG/shared_prefs
+VAULT=/data/hmgapi/brake-indicator-vault
+if [ -d "$SP" ]; then
+    mkdir -p "$VAULT" && chmod 700 "$VAULT"
+    for xf in "$SP"/*.xml; do
+        [ -f "$xf" ] && cp "$xf" "$VAULT/${xf##*/}" && chmod 600 "$VAULT/${xf##*/}"
+    done
+fi
+"""
+
+vault_post = """
+# Restore backed-up shared_prefs if APK reinstall wiped /data/data/dev.lemoyne.brakeindicator
+if [ -d "$VAULT" ] && [ -f /data/system/packages.list ]; then
+    app_uid=""
+    while read -r p u rest; do
+        if [ "$p" = "$PKG" ]; then app_uid=$u; break; fi
+    done < /data/system/packages.list
+    if [ -n "$app_uid" ] && [ -d "/data/data/$PKG" ]; then
+        mkdir -p "$SP"
+        chown "$app_uid:$app_uid" "$SP" 2>/dev/null || true
+        chmod 771 "$SP" 2>/dev/null || true
+        for vf in "$VAULT"/*.xml; do
+            [ -f "$vf" ] || continue
+            dest="$SP/${vf##*/}"
+            if [ ! -f "$dest" ]; then
+                cp "$vf" "$dest"
+                chown "$app_uid:$app_uid" "$dest" 2>/dev/null || true
+                chmod 660 "$dest" 2>/dev/null || true
+            fi
+        done
+    fi
+fi
+"""
+
+lines = orig_post.splitlines(True)
+if lines and lines[0].startswith("#!"):
+    wrapped_post = lines[0] + vault_pre + "".join(lines[1:]) + vault_post
+else:
+    wrapped_post = "#!/system/bin/sh\n" + vault_pre + orig_post + vault_post
+swap_in_zip(nem_pkg, "scripts/postinstall.sh", wrapped_post.encode("utf-8"))
+
 open_sh = os.path.join(mod, "open.sh")
 if os.path.isfile(open_sh):
     swap_in_zip(nem_pkg, "bin/open.sh", open(open_sh, "rb").read())
-    swap_in_zip(nem_usb, f"packages/hmgapi.{mod}.zip", open(nem_pkg, "rb").read())
+swap_in_zip(nem_usb, f"packages/hmgapi.{mod}.zip", open(nem_pkg, "rb").read())
 
 with zipfile.ZipFile(hmg_usb, "w", zipfile.ZIP_STORED) as z:
     zi = zipfile.ZipInfo(f"HMGAPI/updates/{mod}-v{ver}.zip", (2026, 1, 1, 0, 0, 0))

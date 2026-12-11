@@ -121,6 +121,7 @@ public final class TestMain {
         testUsbExporterMountsAndAtomicWrite();
         testV0103StandbyPowerGating();
         testV0104ColdBootParkDeferralAndBtSettleGuard();
+        testV0107HomeWifiRoutingAndRilCarrierDns();
 
         System.out.println(passed + " ok, " + failed + " failed");
         if (failed > 0) {
@@ -1093,8 +1094,8 @@ public final class TestMain {
 
         String summary = rec.buildSummaryReport(
                 IndicatorConfig.defaults(), "BLE @hmgapi-ble (Veepeak)", "OK (20Hz)", null);
-        eq("Summary banner is v0.10.6 with Active Brake Model",
-                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.6 Calibration Summary")
+        eq("Summary banner is v0.10.7 with Active Brake Model",
+                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.7 Calibration Summary")
                         && summary.contains("Active Brake Model  :")));
         eq("Summary includes confusion matrix and Pedal Switch Rec.",
                 Boolean.TRUE, Boolean.valueOf(summary.contains("TP=2  FP=1  TN=2  FN=1")
@@ -5961,6 +5962,94 @@ public final class TestMain {
         } finally {
             client.close();
             closeBoth.close();
+        }
+    }
+
+    private static void testV0107HomeWifiRoutingAndRilCarrierDns() throws Exception {
+        String ioniq5ProcRoute =
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+                        + "rmnet0\t00000000\t2D1F8B0A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+                        + "rmnet0\t2D1F8B0A\t00000000\t0005\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n"
+                        + "rmnet0\t140ABB67\t2D1F8B0A\t0007\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n"
+                        + "rmnet0\t0AAC10AC\t2D1F8B0A\t0007\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n"
+                        + "rmnet0\t14AC10AC\t2D1F8B0A\t0007\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n";
+
+        // 1. When HMG-API Home Wi-Fi is "up" on table 95, evaluateRoute prefers WIFI (not rmnet0 CELLULAR!)
+        NetworkRouteResolver.RouteSnapshot homeSnap = NetworkRouteResolver.evaluateRoute(
+                ioniq5ProcRoute,
+                "{\"state\":\"up\",\"rssi\":-74,\"freq\":5180}",
+                "",
+                "192.168.50.42",
+                Arrays.asList("192.168.50.1"));
+        eq("v0.10.7 Home Wi-Fi table 95 detected as WIFI transport over rmnet0 main route",
+                AutoExportCoordinator.TransportKind.WIFI, homeSnap.transport.kind);
+        eq("v0.10.7 Home Wi-Fi label includes RSSI & 5 GHz band",
+                "Home Wi-Fi (-74 dBm \u00B7 5 GHz)", homeSnap.transport.label);
+        eq("v0.10.7 Home Wi-Fi retains cellular backup flag when rmnet0 is up",
+                Boolean.TRUE, Boolean.valueOf(homeSnap.hasCellularFallback));
+        TlsHttpClient.BindOptions bindOpts = homeSnap.buildHomeWifiBindOptions(2000);
+        eq("v0.10.7 Home Wi-Fi builds wlan0 BindOptions",
+                "192.168.50.42", bindOpts != null && bindOpts.localAddress != null
+                        ? bindOpts.localAddress.getHostAddress() : "");
+
+        // 2. Mode 2 SoftAP hijack guard (192.168.0.1) falls back cleanly to LTE (rmnet0)
+        NetworkRouteResolver.RouteSnapshot apHijackSnap = NetworkRouteResolver.evaluateRoute(
+                ioniq5ProcRoute,
+                "{\"state\":\"up\",\"rssi\":-74,\"freq\":5180}",
+                "",
+                "192.168.0.1",
+                Collections.<String>emptyList());
+        eq("v0.10.7 Mode 2 SoftAP 192.168.0.1 never binds as Home Wi-Fi client",
+                AutoExportCoordinator.TransportKind.CELLULAR, apHijackSnap.transport.kind);
+
+        // 3. QMI RIL /32 carrier DNS extraction prioritizes 172.16.172.10/20 ahead of 103.187.10.20
+        List<String> rilDns = NetworkRouteResolver.extractCellularDnsFromProcRoute(ioniq5ProcRoute, "rmnet0");
+        eq("v0.10.7 extracts 3 /32 gateway host routes on rmnet0",
+                Arrays.asList("172.16.172.10", "172.16.172.20", "103.187.10.20"), rilDns);
+
+        // 4. Direct RFC 1035 cellular DNS fallback over live loopback UDP when InetAddress.getByName fails
+        final java.net.DatagramSocket dnsSrv = new java.net.DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        Thread dnsWorker = new Thread("TestFakeDns53") {
+            @Override
+            public void run() {
+                byte[] buf = new byte[512];
+                try {
+                    java.net.DatagramPacket req = new java.net.DatagramPacket(buf, buf.length);
+                    dnsSrv.receive(req);
+                    int qLen = req.getLength();
+                    byte[] resp = new byte[qLen + 16];
+                    System.arraycopy(buf, 0, resp, 0, qLen);
+                    resp[2] = (byte) 0x81;
+                    resp[3] = (byte) 0x80;
+                    resp[6] = 0x00;
+                    resp[7] = 0x01; // ANCOUNT=1
+                    int p = qLen;
+                    resp[p++] = (byte) 0xC0; resp[p++] = 0x0C; // pointer to QNAME
+                    resp[p++] = 0x00; resp[p++] = 0x01; // TYPE A
+                    resp[p++] = 0x00; resp[p++] = 0x01; // CLASS IN
+                    resp[p++] = 0x00; resp[p++] = 0x00; resp[p++] = 0x00; resp[p++] = 0x3C; // TTL 60
+                    resp[p++] = 0x00; resp[p++] = 0x04; // RDLENGTH 4
+                    resp[p++] = (byte) 140; resp[p++] = (byte) 82; resp[p++] = (byte) 112; resp[p++] = (byte) 6;
+                    dnsSrv.send(new java.net.DatagramPacket(resp, p, req.getAddress(), req.getPort()));
+                } catch (Exception ignored) {}
+            }
+        };
+        dnsWorker.setDaemon(true);
+        dnsWorker.start();
+        try {
+            HomeWifiDnsResolver customDns = new HomeWifiDnsResolver(
+                    null,
+                    new java.net.InetSocketAddress[] {
+                        new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), dnsSrv.getLocalPort())
+                    },
+                    1500);
+            TlsHttpClient.fallbackResolverForTests = customDns;
+            InetAddress resolved = TlsHttpClient.resolveTargetAddress("unresolvable-gen5w-lte.invalid", null);
+            eq("v0.10.7 TlsHttpClient falls back to direct RFC 1035 cellular DNS on UnknownHostException",
+                    "140.82.112.6", resolved.getHostAddress());
+        } finally {
+            TlsHttpClient.fallbackResolverForTests = null;
+            dnsSrv.close();
         }
     }
 

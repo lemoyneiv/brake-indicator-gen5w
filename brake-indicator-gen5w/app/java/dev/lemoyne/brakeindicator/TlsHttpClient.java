@@ -179,6 +179,56 @@ public final class TlsHttpClient {
         }
     }
 
+    public interface HostResolver {
+        InetAddress resolve(String host) throws IOException;
+    }
+
+    public static final class BindOptions {
+        public final InetAddress localAddress;
+        public final HostResolver resolver;
+        public final String routeTag;
+
+        public BindOptions(InetAddress localAddress, HostResolver resolver, String routeTag) {
+            this.localAddress = localAddress;
+            this.resolver = resolver;
+            this.routeTag = routeTag == null ? "" : routeTag;
+        }
+    }
+
+    static volatile HostResolver fallbackResolverForTests = null;
+
+    private static boolean isLoopbackHost(String host) {
+        if (host == null) return false;
+        String h = host.trim().toLowerCase(Locale.US);
+        return "localhost".equals(h) || h.startsWith("127.") || "::1".equals(h);
+    }
+
+    static InetAddress resolveTargetAddress(String host, BindOptions bindOpts) throws IOException {
+        if (bindOpts != null && bindOpts.resolver != null) {
+            return bindOpts.resolver.resolve(host);
+        }
+        try {
+            return InetAddress.getByName(host);
+        } catch (IOException primaryErr) {
+            if (isLoopbackHost(host)) {
+                throw primaryErr;
+            }
+            HostResolver cellFallback = fallbackResolverForTests != null
+                    ? fallbackResolverForTests
+                    : NetworkRouteResolver.buildSystemCellularFallbackResolver(1500);
+            if (cellFallback != null) {
+                try {
+                    InetAddress fallbackAddr = cellFallback.resolve(host);
+                    if (fallbackAddr != null) {
+                        return fallbackAddr;
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+            throw primaryErr;
+        }
+    }
+
     public HttpResponse execute(
             String method,
             String host,
@@ -187,11 +237,42 @@ public final class TlsHttpClient {
             String path,
             Map<String, String> headers,
             byte[] body) throws IOException {
+        if (!isLoopbackHost(host)) {
+            NetworkRouteResolver.RouteSnapshot route = NetworkRouteResolver.resolveActiveRoute();
+            if (route.isHomeWifi) {
+                BindOptions homeOpts = route.buildHomeWifiBindOptions(4000);
+                if (homeOpts != null) {
+                    try {
+                        return execute(method, host, port, sniAndVerifyHost, path, headers, body, homeOpts);
+                    } catch (IOException homeErr) {
+                        if (!route.hasCellularFallback) {
+                            throw homeErr;
+                        }
+                    }
+                }
+            }
+        }
+        return execute(method, host, port, sniAndVerifyHost, path, headers, body, null);
+    }
+
+    public HttpResponse execute(
+            String method,
+            String host,
+            int port,
+            String sniAndVerifyHost,
+            String path,
+            Map<String, String> headers,
+            byte[] body,
+            BindOptions bindOpts) throws IOException {
         String verifyHost = (sniAndVerifyHost == null || sniAndVerifyHost.isEmpty()) ? host : sniAndVerifyHost;
+        InetAddress targetAddr = resolveTargetAddress(host, bindOpts);
         Socket raw = new Socket();
         TlsSession tls = null;
         try {
-            raw.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+            if (bindOpts != null && bindOpts.localAddress != null) {
+                raw.bind(new InetSocketAddress(bindOpts.localAddress, 0));
+            }
+            raw.connect(new InetSocketAddress(targetAddr, port), connectTimeoutMs);
             raw.setSoTimeout(readTimeoutMs);
             raw.setTcpNoDelay(true);
 
@@ -215,10 +296,33 @@ public final class TlsHttpClient {
             String verifyHost,
             String path,
             Map<String, String> headers) {
+        if (!isLoopbackHost(connectHost)) {
+            NetworkRouteResolver.RouteSnapshot route = NetworkRouteResolver.resolveActiveRoute();
+            if (route.isHomeWifi) {
+                BindOptions homeOpts = route.buildHomeWifiBindOptions(4000);
+                if (homeOpts != null) {
+                    ProbeResult homePr = probe(connectHost, port, verifyHost, path, headers, homeOpts);
+                    if (homePr.ok || !route.hasCellularFallback) {
+                        return homePr;
+                    }
+                }
+            }
+        }
+        return probe(connectHost, port, verifyHost, path, headers, null);
+    }
+
+    public ProbeResult probe(
+            String connectHost,
+            int port,
+            String verifyHost,
+            String path,
+            Map<String, String> headers,
+            BindOptions bindOpts) {
         long t0 = System.nanoTime();
         String ip;
+        InetAddress addr;
         try {
-            InetAddress addr = InetAddress.getByName(connectHost);
+            addr = resolveTargetAddress(connectHost, bindOpts);
             ip = addr.getHostAddress();
         } catch (Exception e) {
             long dnsMs = elapsedMsSince(t0);
@@ -234,7 +338,10 @@ public final class TlsHttpClient {
         long tlsMs = 0L;
         try {
             long tTcp = System.nanoTime();
-            raw.connect(new InetSocketAddress(ip, port), connectTimeoutMs);
+            if (bindOpts != null && bindOpts.localAddress != null) {
+                raw.bind(new InetSocketAddress(bindOpts.localAddress, 0));
+            }
+            raw.connect(new InetSocketAddress(addr, port), connectTimeoutMs);
             raw.setSoTimeout(readTimeoutMs);
             raw.setTcpNoDelay(true);
             tcpMs = elapsedMsSince(tTcp);
@@ -1593,7 +1700,7 @@ public final class TlsHttpClient {
             }
         }
         if (!hasUa) {
-            sb.append("User-Agent: brake-indicator-gen5w/0.10.6\r\n");
+            sb.append("User-Agent: brake-indicator-gen5w/0.10.7\r\n");
         }
         if (bodyLen > 0 || "PUT".equalsIgnoreCase(method) || "POST".equalsIgnoreCase(method)) {
             sb.append("Content-Length: ").append(bodyLen).append("\r\n");

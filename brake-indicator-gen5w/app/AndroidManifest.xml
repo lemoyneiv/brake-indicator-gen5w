@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.lemoyne.brakeindicator"
-    android:versionCode="29"
-    android:versionName="0.10.6">
+    android:versionCode="30"
+    android:versionName="0.10.7">
 
     <uses-sdk
         android:minSdkVersion="19"
@@ -49,6 +49,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="hmgapi.intent.action.STATE_CHANGED" />
+                <action android:name="hmgapi.intent.action.USB_FOLDER" />
             </intent-filter>
         </receiver>
     </application>

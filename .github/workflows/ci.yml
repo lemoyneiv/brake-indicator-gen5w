@@ -25,6 +25,6 @@ jobs:
           test "$w" = "$s" || { echo "ci.yml calls mod.yml@$w, hmgapi-sdk.json pins $s"; exit 1; }
 
   mod:
-    uses: lemoyneiv/HMG-API/.github/workflows/mod.yml@5baa12e4742773aee52daaaa83c3948343b1d5f0
+    uses: lemoyneiv/HMG-API/.github/workflows/mod.yml@1bfa22de980125ec1460cfe410d736017b30a060
     with:
       hmgapi-repo: lemoyneiv/HMG-API

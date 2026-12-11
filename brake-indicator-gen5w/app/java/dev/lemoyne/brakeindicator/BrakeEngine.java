@@ -252,6 +252,22 @@ public final class BrakeEngine {
         };
         evalThread.setDaemon(true);
         evalThread.start();
+
+        if (!cloudStore.load().hasCredentials()) {
+            Thread usbBootCheck = new Thread("BrakeUsbProvisionBoot") {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(6000L);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                    checkUsbProvisioningAsync();
+                }
+            };
+            usbBootCheck.setDaemon(true);
+            usbBootCheck.start();
+        }
     }
 
     public void addListener(StateListener l) {
@@ -557,7 +573,40 @@ public final class BrakeEngine {
         });
     }
 
+    public void checkUsbProvisioningAsync() {
+        if (cloudStore.load().hasCredentials()) {
+            return;
+        }
+        autoExportExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (cloudStore.load().hasCredentials()) return;
+                    List<String> roots = findUsbRoots();
+                    if (roots == null || roots.isEmpty()) return;
+                    CloudUploadConfig.UsbImportResult imp =
+                            CloudUploadConfig.tryImportFromUsbRoots(roots, cloudStore);
+                    if (imp.imported) {
+                        autoExport.setCloudConfiguredState(cloudStore.load().hasCredentials());
+                        recorder.recordExternalEvent(obdClient.monotonicMs(), imp.message);
+                        try {
+                            HmgApi.toast(appContext, "Brake Indicator: GitHub cloud upload configured from USB");
+                        } catch (Throwable ignored) {}
+                        if (!autoExport.getPendingQueue().isEmpty()) {
+                            performPendingQueueDrain(true);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
     public AutoExportCoordinator.TransportInfo detectActiveTransport() {
+        NetworkRouteResolver.RouteSnapshot route = NetworkRouteResolver.resolveActiveRoute();
+        if (route.isHomeWifi) {
+            return route.transport;
+        }
         try {
             ConnectivityManager cm =
                     (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -576,7 +625,7 @@ public final class BrakeEngine {
             }
         } catch (Throwable ignored) {
         }
-        return AutoExportCoordinator.readKernelDefaultRoute();
+        return route.transport;
     }
 
     private List<String> findUsbRoots() {

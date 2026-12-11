@@ -13,8 +13,11 @@ import hmgapi.client.HmgApi;
 public final class BootReceiver extends BroadcastReceiver {
 
     @Override
-    public void onReceive(final Context context, Intent intent) {
+    public void onReceive(final Context context, final Intent intent) {
         if (context == null) return;
+        final String action = intent != null ? intent.getAction() : "";
+        final boolean usbMounted = intent != null && HmgApi.ACTION_USB_FOLDER.equals(action)
+                && intent.getBooleanExtra(HmgApi.EXTRA_MOUNTED, true);
         final PendingResult pending = goAsync();
         Thread worker = new Thread("BrakeBootCheck") {
             @Override
@@ -23,6 +26,9 @@ public final class BootReceiver extends BroadcastReceiver {
                     HmgApi api = HmgApi.connect().timeout(2000);
                     if (!api.available() || api.mod() != null) {
                         context.startService(new Intent(context, OverlayService.class));
+                        if (usbMounted) {
+                            BrakeEngine.getInstance(context).checkUsbProvisioningAsync();
+                        }
                     }
                 } catch (Throwable ignored) {
                 } finally {

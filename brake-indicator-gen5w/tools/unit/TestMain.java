@@ -1093,8 +1093,8 @@ public final class TestMain {
 
         String summary = rec.buildSummaryReport(
                 IndicatorConfig.defaults(), "BLE @hmgapi-ble (Veepeak)", "OK (20Hz)", null);
-        eq("Summary banner is v0.10.4 with Active Brake Model",
-                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.4 Calibration Summary")
+        eq("Summary banner is v0.10.5 with Active Brake Model",
+                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.5 Calibration Summary")
                         && summary.contains("Active Brake Model  :")));
         eq("Summary includes confusion matrix and Pedal Switch Rec.",
                 Boolean.TRUE, Boolean.valueOf(summary.contains("TP=2  FP=1  TN=2  FN=1")
@@ -5932,6 +5932,24 @@ public final class TestMain {
                     Boolean.FALSE, Boolean.valueOf(client.canAttemptDirectBleAtMonoForTest(13_490L)));
             eq("v0.10.4 STATE_ON (12) allows BLE at +2.50s",
                     Boolean.TRUE, Boolean.valueOf(client.canAttemptDirectBleAtMonoForTest(13_500L)));
+
+            // 6. v0.10.5 regression: recycleBleSession() must wake blocked hmgapi-ble-rx reader without BufferedReader.lock deadlock
+            final ObdBrakeClient recycleTarget = client;
+            final boolean[] recycledCleanly = { false };
+            Thread recycler = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    recycleTarget.recycleBleSession();
+                    recycledCleanly[0] = true;
+                }
+            }, "TestBleRecycler");
+            recycler.setDaemon(true);
+            long tRecycleStart = System.currentTimeMillis();
+            recycler.start();
+            recycler.join(1500L);
+            long recycleElapsed = System.currentTimeMillis() - tRecycleStart;
+            eq("v0.10.5 recycleBleSession() wakes blocked reader without deadlock (<1500ms, took " + recycleElapsed + "ms)",
+                    Boolean.TRUE, Boolean.valueOf(recycledCleanly[0] && !recycler.isAlive()));
         } finally {
             client.close();
             closeBoth.close();

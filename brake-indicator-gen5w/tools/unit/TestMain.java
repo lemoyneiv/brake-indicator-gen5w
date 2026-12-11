@@ -1093,8 +1093,8 @@ public final class TestMain {
 
         String summary = rec.buildSummaryReport(
                 IndicatorConfig.defaults(), "BLE @hmgapi-ble (Veepeak)", "OK (20Hz)", null);
-        eq("Summary banner is v0.10.5 with Active Brake Model",
-                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.5 Calibration Summary")
+        eq("Summary banner is v0.10.6 with Active Brake Model",
+                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.6 Calibration Summary")
                         && summary.contains("Active Brake Model  :")));
         eq("Summary includes confusion matrix and Pedal Switch Rec.",
                 Boolean.TRUE, Boolean.valueOf(summary.contains("TP=2  FP=1  TN=2  FN=1")
@@ -5933,7 +5933,15 @@ public final class TestMain {
             eq("v0.10.4 STATE_ON (12) allows BLE at +2.50s",
                     Boolean.TRUE, Boolean.valueOf(client.canAttemptDirectBleAtMonoForTest(13_500L)));
 
-            // 6. v0.10.5 regression: recycleBleSession() must wake blocked hmgapi-ble-rx reader without BufferedReader.lock deadlock
+            // 6. v0.10.6 regression: verify bundled hmgapi.client.Ble includes wakeUnderlying cross-thread socket wake
+            boolean hasWakeUnderlying = false;
+            try {
+                hasWakeUnderlying = hmgapi.client.Ble.class.getDeclaredField("wakeUnderlying") != null;
+            } catch (NoSuchFieldException ignored) {
+            }
+            eq("v0.10.6 bundled hmgapi.client.Ble includes wakeUnderlying LocalSocket shutdown fix",
+                    Boolean.TRUE, Boolean.valueOf(hasWakeUnderlying));
+
             final ObdBrakeClient recycleTarget = client;
             final boolean[] recycledCleanly = { false };
             Thread recycler = new Thread(new Runnable() {
@@ -5948,7 +5956,7 @@ public final class TestMain {
             recycler.start();
             recycler.join(1500L);
             long recycleElapsed = System.currentTimeMillis() - tRecycleStart;
-            eq("v0.10.5 recycleBleSession() wakes blocked reader without deadlock (<1500ms, took " + recycleElapsed + "ms)",
+            eq("v0.10.6 recycleBleSession() wakes blocked reader without deadlock (<1500ms, took " + recycleElapsed + "ms)",
                     Boolean.TRUE, Boolean.valueOf(recycledCleanly[0] && !recycler.isAlive()));
         } finally {
             client.close();

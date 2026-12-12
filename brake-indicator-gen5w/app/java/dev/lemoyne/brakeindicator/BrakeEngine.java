@@ -98,7 +98,7 @@ public final class BrakeEngine {
 
     private final Context appContext;
     private final TelemetryRecorder recorder = new TelemetryRecorder();
-    private final AutoExportCoordinator autoExport = new AutoExportCoordinator();
+    private final AutoExportCoordinator autoExport;
     private final HevRegenProbe hevProbe = new HevRegenProbe();
     private final GitHubUploader gitHubUploader = new GitHubUploader();
     private final ModelManager modelManager;
@@ -132,6 +132,9 @@ public final class BrakeEngine {
 
     private BrakeEngine(final Context appContext) {
         this.appContext = appContext;
+        this.autoExport = new AutoExportCoordinator(
+                new PendingUploadQueue(new File(appContext.getFilesDir(), "pending-uploads")),
+                new CloudUploadConfig.DailyByteBudget());
         final SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         ObdBrakeClient.PairingStore store = new ObdBrakeClient.PairingStore() {
             @Override
@@ -574,14 +577,10 @@ public final class BrakeEngine {
     }
 
     public void checkUsbProvisioningAsync() {
-        if (cloudStore.load().hasCredentials()) {
-            return;
-        }
         autoExportExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (cloudStore.load().hasCredentials()) return;
                     List<String> roots = findUsbRoots();
                     if (roots == null || roots.isEmpty()) return;
                     CloudUploadConfig.UsbImportResult imp =
@@ -604,7 +603,12 @@ public final class BrakeEngine {
 
     public AutoExportCoordinator.TransportInfo detectActiveTransport() {
         NetworkRouteResolver.RouteSnapshot route = NetworkRouteResolver.resolveActiveRoute();
-        if (route.isHomeWifi) {
+        if (route.isHomeWifi || route.transport.kind == AutoExportCoordinator.TransportKind.WIFI) {
+            return route.transport;
+        }
+        if (!route.cellularAllowed) {
+            // HMG-API firewall (mods-net.txt mode=home/block) blocks rmnet+ for this app UID;
+            // never let ConnectivityManager report MOBILE as usable when cellular is blocked.
             return route.transport;
         }
         try {
@@ -746,6 +750,10 @@ public final class BrakeEngine {
         if (net.kind == AutoExportCoordinator.TransportKind.NONE) {
             return;
         }
+        if (net.kind == AutoExportCoordinator.TransportKind.CELLULAR
+                && autoExport.isCellularBackedOff(obdClient.monotonicMs())) {
+            return;
+        }
         modelManager.markBootParkedCheckDone();
         ModelManager.UpdateOutcome mOut = modelManager.checkForUpdate(
                 false,
@@ -852,6 +860,8 @@ public final class BrakeEngine {
 
     private void evalLoop() {
         boolean sawOutOfParkForModel = false;
+        boolean lastWifiActive = false;
+        long lastWifiProbeMonoMs = 0L;
         while (running.get()) {
             long tickStartMono = obdClient.monotonicMs();
             boolean powerOn = true;
@@ -896,16 +906,36 @@ public final class BrakeEngine {
                     recorder.record(snap, System.currentTimeMillis());
                 }
 
-                if (Boolean.FALSE.equals(snap.gearPark)) {
+                if (powerOn && Boolean.FALSE.equals(snap.gearPark)) {
                     sawOutOfParkForModel = true;
                 }
-                boolean parkedNearRest = Boolean.TRUE.equals(snap.gearPark)
+                boolean parkedNearRest = (Boolean.TRUE.equals(snap.gearPark) || !powerOn)
                         && (snap.speedKmh == null || snap.speedKmh.floatValue() < 3.0f);
+
+                // Detect HMG-API Home Wi-Fi (table 95) coming up in adm/delay_mode after IG OFF:
+                // immediately clear any cellular stall backoff and flush spooled drives + OTA check!
+                boolean wantWifiWatch = !powerOn
+                        || !autoExport.getPendingQueue().isEmpty()
+                        || (parkedNearRest && (sawOutOfParkForModel || modelManager.shouldRunBootParkedCheck()));
+                if (wantWifiWatch && (tickStartMono - lastWifiProbeMonoMs) >= 1500L) {
+                    lastWifiProbeMonoMs = tickStartMono;
+                    NetworkRouteResolver.RouteSnapshot route = NetworkRouteResolver.resolveActiveRoute();
+                    boolean wifiNow = route.isHomeWifi
+                            || route.transport.kind == AutoExportCoordinator.TransportKind.WIFI;
+                    if (wifiNow && !lastWifiActive) {
+                        autoExport.onWifiConnected();
+                        nextBootModelCheckMonoMs = 0L;
+                    }
+                    lastWifiActive = wifiNow;
+                } else if (powerOn && Boolean.FALSE.equals(snap.gearPark)) {
+                    lastWifiActive = false;
+                }
 
                 boolean anyAutoEnabled = cfg.autoExportUsb
                         || cloudStore.load().isReadyForAutoUpload(cfg);
                 final AutoExportCoordinator.Trigger dueTrigger = autoExport.pollDueTrigger(
                         anyAutoEnabled,
+                        powerOn,
                         snap.gearPark,
                         snap.speedKmh,
                         snap.moving,

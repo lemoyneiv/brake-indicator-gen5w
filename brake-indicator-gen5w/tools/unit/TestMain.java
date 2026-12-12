@@ -122,6 +122,7 @@ public final class TestMain {
         testV0103StandbyPowerGating();
         testV0104ColdBootParkDeferralAndBtSettleGuard();
         testV0107HomeWifiRoutingAndRilCarrierDns();
+        testV0108HomeWifiDiskSpoolIgOffAndLteBackoff();
 
         System.out.println(passed + " ok, " + failed + " failed");
         if (failed > 0) {
@@ -1094,8 +1095,8 @@ public final class TestMain {
 
         String summary = rec.buildSummaryReport(
                 IndicatorConfig.defaults(), "BLE @hmgapi-ble (Veepeak)", "OK (20Hz)", null);
-        eq("Summary banner is v0.10.7 with Active Brake Model",
-                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.7 Calibration Summary")
+        eq("Summary banner is v0.10.8 with Active Brake Model",
+                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.8 Calibration Summary")
                         && summary.contains("Active Brake Model  :")));
         eq("Summary includes confusion matrix and Pedal Switch Rec.",
                 Boolean.TRUE, Boolean.valueOf(summary.contains("TP=2  FP=1  TN=2  FN=1")
@@ -6050,6 +6051,200 @@ public final class TestMain {
         } finally {
             TlsHttpClient.fallbackResolverForTests = null;
             dnsSrv.close();
+        }
+    }
+
+    private static void testV0108HomeWifiDiskSpoolIgOffAndLteBackoff() throws Exception {
+        File tmpDir = Files.createTempDirectory("bi-v0108-spool").toFile();
+        try {
+            File spoolDir = new File(tmpDir, "pending-uploads");
+            CloudUploadConfig cloudCfg = new CloudUploadConfig(
+                    true, "lemoyneiv/brake-indicator-logs", "main", "ghp_ValidTestToken1234567890",
+                    true, false, 5120, "127.0.0.1", 443);
+            CloudUploadConfig.MemoryStore store = new CloudUploadConfig.MemoryStore();
+            store.save(cloudCfg);
+            IndicatorConfig cfg = IndicatorConfig.defaults();
+
+            // 1. Direct EV IG-OFF from Drive (vehiclePowerOn: true -> false while gearPark becomes null)
+            //    + Away-from-home disk spooling across head-unit power-off!
+            PendingUploadQueue diskQ1 = new PendingUploadQueue(spoolDir);
+            AutoExportCoordinator coord1 = new AutoExportCoordinator(
+                    diskQ1, new CloudUploadConfig.DailyByteBudget());
+            TelemetryRecorder rec1 = new TelemetryRecorder();
+            long t = 10_000L;
+            for (int i = 0; i < 10; i++) {
+                BrakeEvaluator.Snapshot s = makeScoredSnapshot(t, false, "OFF", 0, false, false, 3, -1);
+                rec1.record(s, 1765500000000L + t);
+                coord1.pollDueTrigger(true, true, Boolean.FALSE, Float.valueOf(35.0f), Boolean.TRUE, rec1.bufferedRows(), t);
+                t += 50L;
+            }
+            // Driver comes to a stop in D and presses START/STOP (powerOn=false, gearPark=null on CAN sleep)
+            AutoExportCoordinator.Trigger igOffDue = coord1.pollDueTrigger(
+                    true, false, null, Float.valueOf(0.0f), Boolean.FALSE, rec1.bufferedRows(), t);
+            eq("v0.10.8 Direct EV IG-OFF from Drive triggers SHIFT_TO_PARK export",
+                    AutoExportCoordinator.Trigger.SHIFT_TO_PARK, igOffDue);
+
+            final AutoExportCoordinator.TransportInfo[] activeNet = {
+                new AutoExportCoordinator.TransportInfo(AutoExportCoordinator.TransportKind.CELLULAR, "LTE (rmnet0)")
+            };
+            final int[] uploadAttempts = {0};
+            final boolean[] uploadShouldSucceed = {false};
+            final List<String> uploadedNames = new ArrayList<String>();
+            AutoExportCoordinator.NetworkCheck netCheck = new AutoExportCoordinator.NetworkCheck() {
+                @Override
+                public AutoExportCoordinator.TransportInfo activeTransport() {
+                    return activeNet[0];
+                }
+            };
+            AutoExportCoordinator.CloudUploader mockUploader = new AutoExportCoordinator.CloudUploader() {
+                @Override
+                public GitHubUploader.UploadResult upload(
+                        CloudUploadConfig c, PendingUploadQueue.QueuedDrive drive) {
+                    uploadAttempts[0]++;
+                    if (!uploadShouldSucceed[0]) {
+                        return new GitHubUploader.UploadResult(
+                                false, true, 0, null, null, 0L,
+                                "Cloud upload network error: blackholed rmnet0 timeout");
+                    }
+                    uploadedNames.add(drive.archiveFileName);
+                    return new GitHubUploader.UploadResult(
+                            true, false, 201, "drives/" + drive.dateFolder + "/" + drive.archiveFileName,
+                            "abc1234", drive.tarGzBytes.length, "Uploaded " + drive.archiveFileName);
+                }
+            };
+            AutoExportCoordinator.UsbRootLocator noUsb = new AutoExportCoordinator.UsbRootLocator() {
+                @Override
+                public List<String> findMountedUsbRoots() {
+                    return Collections.emptyList();
+                }
+            };
+            AutoExportCoordinator.OutOfParkCheck inPark = new AutoExportCoordinator.OutOfParkCheck() {
+                @Override
+                public boolean isCurrentlyOutOfPark() {
+                    return false;
+                }
+            };
+
+            // Drive #1 away from home: LTE fails -> spooled on disk + 30s LTE stall backoff engaged!
+            AutoExportCoordinator.ActionOutcome out1 = coord1.executeCloudOrUsb(
+                    igOffDue, false, rec1, cfg, store, "BLE OK", "OK (20Hz)",
+                    noUsb, AutoExportCoordinator.DEFAULT_USB_WRITER, netCheck, mockUploader, inPark,
+                    t, 1765500010000L);
+            eq("v0.10.8 Away-from-home drive spooled on disk after dead-LTE timeout",
+                    Boolean.TRUE, Boolean.valueOf(out1.queuedInRam && diskQ1.size() == 1 && out1.message.contains("Spooled on disk")));
+            eq("v0.10.8 1st LTE failure records streak=1 and engages 30s backoff",
+                    Boolean.TRUE, Boolean.valueOf(coord1.getConsecutiveCellularFailures() == 1 && coord1.isCellularBackedOff(t + 15000L)));
+
+            // Poll at +15s while still on dead LTE: skipped with ZERO network calls!
+            coord1.drainPendingQueue(
+                    false, rec1, cfg, cloudCfg, Collections.<String>emptyList(),
+                    AutoExportCoordinator.DEFAULT_USB_WRITER, netCheck, mockUploader,
+                    t + 15000L, 1765500025000L);
+            eq("v0.10.8 Background drain during 30s LTE backoff sends 0 packets",
+                    Integer.valueOf(1), Integer.valueOf(uploadAttempts[0]));
+
+            // Poll at +31s: 2nd LTE attempt fails -> backoff doubles to 60s!
+            coord1.drainPendingQueue(
+                    false, rec1, cfg, cloudCfg, Collections.<String>emptyList(),
+                    AutoExportCoordinator.DEFAULT_USB_WRITER, netCheck, mockUploader,
+                    t + 31000L, 1765500041000L);
+            eq("v0.10.8 2nd LTE failure increments streak=2 (60s backoff)",
+                    Boolean.TRUE, Boolean.valueOf(uploadAttempts[0] == 2
+                            && coord1.getConsecutiveCellularFailures() == 2
+                            && coord1.isCellularBackedOff(t + 80000L)));
+
+            // Simulate head-unit power-off away from home, then Drive #2 home on a brand-new process!
+            PendingUploadQueue diskQ2 = new PendingUploadQueue(spoolDir);
+            eq("v0.10.8 Disk-backed PendingUploadQueue reloads Drive #1 intact after head-unit power-off",
+                    Integer.valueOf(1), Integer.valueOf(diskQ2.size()));
+            AutoExportCoordinator coord2 = new AutoExportCoordinator(
+                    diskQ2, new CloudUploadConfig.DailyByteBudget());
+            TelemetryRecorder rec2 = new TelemetryRecorder();
+            long t2 = 5_000L;
+            for (int i = 0; i < 8; i++) {
+                BrakeEvaluator.Snapshot s = makeScoredSnapshot(t2, true, "PEDAL", 1, true, false, 3, -1);
+                rec2.record(s, 1765503600000L + t2);
+                coord2.pollDueTrigger(true, true, Boolean.FALSE, Float.valueOf(48.0f), Boolean.TRUE, rec2.bufferedRows(), t2);
+                t2 += 50L;
+            }
+            // Arrive in driveway, shift to P while SoftAP still owns wlan0 (dead LTE fails once)
+            AutoExportCoordinator.Trigger homeParkDue = coord2.pollDueTrigger(
+                    true, true, Boolean.TRUE, Float.valueOf(0.0f), Boolean.FALSE, rec2.bufferedRows(), t2);
+            coord2.executeCloudOrUsb(
+                    homeParkDue, false, rec2, cfg, store, "BLE OK", "OK (20Hz)",
+                    noUsb, AutoExportCoordinator.DEFAULT_USB_WRITER, netCheck, mockUploader, inPark,
+                    t2, 1765503650000L);
+            eq("v0.10.8 Both Drive #1 (morning away) and Drive #2 (home arrival) spooled on disk",
+                    Integer.valueOf(2), Integer.valueOf(diskQ2.size()));
+
+            // 10s after IG OFF + door open: HomeWifiDaemon connects Home Wi-Fi (table 95)!
+            activeNet[0] = new AutoExportCoordinator.TransportInfo(
+                    AutoExportCoordinator.TransportKind.WIFI, "Home Wi-Fi (-65 dBm \u00B7 5 GHz)");
+            uploadShouldSucceed[0] = true;
+            coord2.onWifiConnected();
+            eq("v0.10.8 Home Wi-Fi connection immediately clears LTE stall backoff and arms queue drain",
+                    Boolean.TRUE, Boolean.valueOf(!coord2.isCellularBackedOff(t2 + 10000L)
+                            && coord2.pollQueueDrainDue(t2 + 10000L)));
+            AutoExportCoordinator.ActionOutcome wifiFlush = coord2.drainPendingQueue(
+                    false, rec2, cfg, cloudCfg, Collections.<String>emptyList(),
+                    AutoExportCoordinator.DEFAULT_USB_WRITER, netCheck, mockUploader,
+                    t2 + 10000L, 1765503660000L);
+            eq("v0.10.8 Home Wi-Fi drains BOTH spooled drives in FIFO order and empties disk spool",
+                    Boolean.TRUE,
+                    Boolean.valueOf(wifiFlush.ok
+                            && wifiFlush.uploadedToCloud
+                            && diskQ2.isEmpty()
+                            && uploadedNames.size() == 2));
+            File[] remainingFiles = spoolDir.listFiles();
+            eq("v0.10.8 Disk spool directory has 0 leftover files after Home Wi-Fi upload",
+                    Integer.valueOf(0), Integer.valueOf(remainingFiles == null ? 0 : remainingFiles.length));
+
+            // 2. NetworkRouteResolver modModes & rule905Active Home Wi-Fi guards
+            String ioniq5ProcRoute =
+                    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+                            + "rmnet0\t00000000\t2D1F8B0A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+            String openlinkAllowBrakeHomeJson =
+                    "{\"netMode\":\"allow\",\"modModes\":{\"hmgapi-openlink\":\"allow\",\"brake-indicator-gen5w\":\"home\"},"
+                            + "\"homeWifiState\":\"waiting\",\"wlan0Ip\":\"\",\"rule905Active\":false}";
+            NetworkRouteResolver.RouteSnapshot homeOnlyAway = NetworkRouteResolver.evaluateRoute(
+                    ioniq5ProcRoute,
+                    "{\"state\":\"waiting\",\"rssi\":0,\"freq\":0}",
+                    openlinkAllowBrakeHomeJson,
+                    "",
+                    Collections.<String>emptyList());
+            eq("v0.10.8 Honors brake-indicator-gen5w=home in modModes even when OpenLink is allow",
+                    AutoExportCoordinator.TransportKind.NONE, homeOnlyAway.transport.kind);
+            eq("v0.10.8 Marks cellularAllowed=false when HMG-API has brake-indicator-gen5w in home mode",
+                    Boolean.FALSE, Boolean.valueOf(homeOnlyAway.cellularAllowed));
+
+            String allowPendingRule905Json =
+                    "{\"netMode\":\"allow\",\"modModes\":{\"brake-indicator-gen5w\":\"allow\"},"
+                            + "\"homeWifiState\":\"up\",\"wlan0Ip\":\"192.168.1.55\",\"wlan0Dns1\":\"192.168.1.254\",\"rule905Active\":false}";
+            NetworkRouteResolver.RouteSnapshot beforeRule905 = NetworkRouteResolver.evaluateRoute(
+                    ioniq5ProcRoute,
+                    "{\"state\":\"up\",\"rssi\":-68,\"freq\":5180}",
+                    allowPendingRule905Json,
+                    "192.168.1.55",
+                    Collections.<String>emptyList());
+            eq("v0.10.8 Waits for rule905Active=true before binding wlan0Ip in allow mode",
+                    Boolean.FALSE, Boolean.valueOf(beforeRule905.isHomeWifi));
+
+            String allowReadyRule905Json =
+                    "{\"netMode\":\"allow\",\"modModes\":{\"brake-indicator-gen5w\":\"allow\"},"
+                            + "\"homeWifiState\":\"up\",\"wlan0Ip\":\"192.168.1.55\",\"wlan0Dns1\":\"192.168.1.254\",\"rule905Active\":true}";
+            NetworkRouteResolver.RouteSnapshot afterRule905 = NetworkRouteResolver.evaluateRoute(
+                    ioniq5ProcRoute,
+                    "{\"state\":\"up\",\"rssi\":-68,\"freq\":5180}",
+                    allowReadyRule905Json,
+                    "192.168.1.55",
+                    Collections.<String>emptyList());
+            eq("v0.10.8 Activates Home Wi-Fi once rule905Active=true and appends public DNS fallbacks on wlan0",
+                    Boolean.TRUE,
+                    Boolean.valueOf(afterRule905.isHomeWifi
+                            && afterRule905.wlan0Dns.equals(Arrays.asList("192.168.1.254", "1.1.1.1", "8.8.8.8"))));
+        } finally {
+            TlsHttpClient.cellularStalledHint = false;
+            deleteRecursive(tmpDir);
         }
     }
 

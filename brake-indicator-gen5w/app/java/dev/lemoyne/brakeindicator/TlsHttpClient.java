@@ -196,6 +196,7 @@ public final class TlsHttpClient {
     }
 
     static volatile HostResolver fallbackResolverForTests = null;
+    static volatile boolean cellularStalledHint = false;
 
     private static boolean isLoopbackHost(String host) {
         if (host == null) return false;
@@ -215,7 +216,7 @@ public final class TlsHttpClient {
             }
             HostResolver cellFallback = fallbackResolverForTests != null
                     ? fallbackResolverForTests
-                    : NetworkRouteResolver.buildSystemCellularFallbackResolver(1500);
+                    : NetworkRouteResolver.buildSystemCellularFallbackResolver(1000);
             if (cellFallback != null) {
                 try {
                     InetAddress fallbackAddr = cellFallback.resolve(host);
@@ -245,7 +246,7 @@ public final class TlsHttpClient {
                     try {
                         return execute(method, host, port, sniAndVerifyHost, path, headers, body, homeOpts);
                     } catch (IOException homeErr) {
-                        if (!route.hasCellularFallback) {
+                        if (!route.hasCellularFallback || cellularStalledHint) {
                             throw homeErr;
                         }
                     }
@@ -1700,7 +1701,7 @@ public final class TlsHttpClient {
             }
         }
         if (!hasUa) {
-            sb.append("User-Agent: brake-indicator-gen5w/0.10.7\r\n");
+            sb.append("User-Agent: brake-indicator-gen5w/0.10.8\r\n");
         }
         if (bodyLen > 0 || "PUT".equalsIgnoreCase(method) || "POST".equalsIgnoreCase(method)) {
             sb.append("Content-Length: ").append(bodyLen).append("\r\n");

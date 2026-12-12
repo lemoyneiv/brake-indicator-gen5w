@@ -33,6 +33,12 @@ public final class AutoExportCoordinator {
     /** Longer backoff after non-retryable HTTP auth/config error (401/403/404). */
     public static final long CLOUD_AUTH_BACKOFF_MS = 60000L;
 
+    /** Exponential cellular stall backoff steps when LTE (rmnet0) fails consecutively. */
+    public static final long CELLULAR_STALL_BACKOFF_1_MS = 30000L;
+    public static final long CELLULAR_STALL_BACKOFF_2_MS = 60000L;
+    public static final long CELLULAR_STALL_BACKOFF_3_MS = 120000L;
+    public static final long CELLULAR_STALL_BACKOFF_MAX_MS = 300000L;
+
     public enum Trigger {
         NONE("", ""),
         SHIFT_TO_PARK("AUTO (SHIFT_TO_PARK)", "Park"),
@@ -229,6 +235,8 @@ public final class AutoExportCoordinator {
     private boolean loggedWriteErrorNotice;
     private long nextProbeAllowedMonoMs;
     private long nextQueueDrainMonoMs;
+    private int consecutiveCellularFailures;
+    private long nextCellularAllowedMonoMs;
 
     private int autoExportCount;
     private int totalExportCount;
@@ -352,6 +360,14 @@ public final class AutoExportCoordinator {
         return parseProcNetRoute(sb.toString());
     }
 
+    public static long cellularStallBackoffMs(int streak) {
+        if (streak <= 0) return 0L;
+        if (streak == 1) return CELLULAR_STALL_BACKOFF_1_MS;
+        if (streak == 2) return CELLULAR_STALL_BACKOFF_2_MS;
+        if (streak == 3) return CELLULAR_STALL_BACKOFF_3_MS;
+        return CELLULAR_STALL_BACKOFF_MAX_MS;
+    }
+
     /**
      * Lightweight O(1) in-memory state update & trigger check safe to invoke at 20 Hz on evalLoop.
      * Performs zero I/O and zero heap allocations.
@@ -363,10 +379,28 @@ public final class AutoExportCoordinator {
             Boolean moving,
             int bufferedRows,
             long nowMonoMs) {
+        return pollDueTrigger(
+                autoExportEnabled, true, gearPark, speedKmh, moving, bufferedRows, nowMonoMs);
+    }
+
+    /**
+     * Vehicle-power-aware overload: also arms {@link Trigger#SHIFT_TO_PARK} when EV ignition turns
+     * off ({@code !vehiclePowerOn}, e.g. pressing {@code START/STOP} directly while stopped in
+     * {@code D}) so completed drives are packaged into the persistent spool immediately even if
+     * CAN stops reporting {@code gear.park} on power-down.
+     */
+    public synchronized Trigger pollDueTrigger(
+            boolean autoExportEnabled,
+            boolean vehiclePowerOn,
+            Boolean gearPark,
+            Float speedKmh,
+            Boolean moving,
+            int bufferedRows,
+            long nowMonoMs) {
         boolean movingEvidence = (speedKmh != null && speedKmh.floatValue() >= 0.5f)
                 || Boolean.TRUE.equals(moving);
 
-        if (Boolean.FALSE.equals(gearPark)) {
+        if (vehiclePowerOn && Boolean.FALSE.equals(gearPark)) {
             if (outOfParkSinceMonoMs < 0L) {
                 outOfParkSinceMonoMs = nowMonoMs;
             }
@@ -381,14 +415,15 @@ public final class AutoExportCoordinator {
             }
         } else {
             outOfParkSinceMonoMs = -1L;
-            if (!Boolean.TRUE.equals(gearPark)
+            if (vehiclePowerOn
+                    && !Boolean.TRUE.equals(gearPark)
                     && speedKmh != null
                     && speedKmh.floatValue() >= 2.0f) {
                 sawDriveSinceClear = true;
             }
         }
 
-        boolean parkedNearRest = Boolean.TRUE.equals(gearPark)
+        boolean parkedNearRest = (Boolean.TRUE.equals(gearPark) || !vehiclePowerOn)
                 && (speedKmh == null || speedKmh.floatValue() < 3.0f);
         if (parkedNearRest && sawDriveSinceClear && bufferedRows > 0) {
             if (!parkExportPending) {
@@ -420,7 +455,7 @@ public final class AutoExportCoordinator {
     }
 
     /**
-     * Lightweight O(1) check whether queued compressed bundles in RAM are due for a background
+     * Lightweight O(1) check whether queued compressed bundles are due for a background
      * connectivity/USB retry.
      */
     public synchronized boolean pollQueueDrainDue(long nowMonoMs) {
@@ -429,6 +464,25 @@ public final class AutoExportCoordinator {
 
     public synchronized void requestImmediateQueueDrain() {
         nextQueueDrainMonoMs = 0L;
+    }
+
+    /**
+     * Invoked when Home Wi-Fi / Wi-Fi becomes active: clears any cellular stall backoff and
+     * schedules an immediate queue drain so spooled drives upload over Wi-Fi right away.
+     */
+    public synchronized void onWifiConnected() {
+        consecutiveCellularFailures = 0;
+        nextCellularAllowedMonoMs = 0L;
+        nextQueueDrainMonoMs = 0L;
+        TlsHttpClient.cellularStalledHint = false;
+    }
+
+    public synchronized boolean isCellularBackedOff(long nowMonoMs) {
+        return consecutiveCellularFailures > 0 && nowMonoMs < nextCellularAllowedMonoMs;
+    }
+
+    public synchronized int getConsecutiveCellularFailures() {
+        return consecutiveCellularFailures;
     }
 
     public synchronized void setCloudConfiguredState(boolean configured) {
@@ -708,6 +762,13 @@ public final class AutoExportCoordinator {
         TransportInfo net = networkCheck != null
                 ? networkCheck.activeTransport()
                 : new TransportInfo(TransportKind.WIFI, "Wi-Fi");
+        if (net.kind == TransportKind.WIFI) {
+            synchronized (this) {
+                consecutiveCellularFailures = 0;
+                nextCellularAllowedMonoMs = 0L;
+            }
+            TlsHttpClient.cellularStalledHint = false;
+        }
 
         boolean anyCloudOk = false;
         boolean anyUsbFallbackOk = false;
@@ -722,25 +783,40 @@ public final class AutoExportCoordinator {
 
             long estWireBytes = ((long) head.tarGzBytes.length * 4L) / 3L + 512L;
             String blockReason = null;
+            boolean skippedByCellularBackoff = false;
             if (!cloudCfg.hasCredentials()) {
                 blockReason = "Cloud credentials not configured";
             } else if (net.kind == TransportKind.NONE) {
-                blockReason = "Offline";
+                blockReason = "Offline (" + net.label + ")";
             } else if (net.kind == TransportKind.CELLULAR && !cloudCfg.isLteAllowed(cfg)) {
                 blockReason = "Wi-Fi only (LTE upload disabled)";
             } else if (net.kind == TransportKind.CELLULAR
                     && !dailyBudget.canSpend(estWireBytes, cloudCfg.dailyLimitKb, nowWallMs)) {
                 blockReason = "Daily LTE cap (" + cloudCfg.dailyLimitKb + " KB) reached";
+            } else if (net.kind == TransportKind.CELLULAR && !forceCloudOnly && isCellularBackedOff(nowMonoMs)) {
+                long remSec;
+                synchronized (this) {
+                    remSec = Math.max(1L, (nextCellularAllowedMonoMs - nowMonoMs + 999L) / 1000L);
+                }
+                blockReason = "LTE stall backoff (" + remSec + "s) \u2014 awaiting Home Wi-Fi";
+                skippedByCellularBackoff = true;
             }
 
+            boolean attemptedUpload = false;
             boolean retryableFailure = true;
             if (blockReason == null) {
+                attemptedUpload = true;
                 GitHubUploader.UploadResult upRes = effectiveUploader.upload(cloudCfg, head);
                 if (upRes.ok) {
                     if (net.kind == TransportKind.CELLULAR) {
                         long spent = upRes.wireBytesSent > 0L ? upRes.wireBytesSent : estWireBytes;
                         dailyBudget.recordSpent(spent, nowWallMs);
                     }
+                    synchronized (this) {
+                        consecutiveCellularFailures = 0;
+                        nextCellularAllowedMonoMs = 0L;
+                    }
+                    TlsHttpClient.cellularStalledHint = false;
                     pendingQueue.remove(head);
                     anyCloudOk = true;
                     lastTarget = upRes.remotePath;
@@ -789,14 +865,34 @@ public final class AutoExportCoordinator {
                 }
             }
 
-            // Keep safely compressed in PendingUploadQueue for automatic retry when LTE/Wi-Fi/USB returns
-            head.attemptCount++;
+            // Keep safely compressed in PendingUploadQueue for automatic retry when Home Wi-Fi / USB returns
+            if (!skippedByCellularBackoff) {
+                head.attemptCount++;
+            }
             head.lastError = blockReason;
-            long backoff = retryableFailure ? CLOUD_QUEUE_RETRY_MS : CLOUD_AUTH_BACKOFF_MS;
-            int kb = Math.max(1, (head.tarGzBytes.length + 512) / 1024);
+            long backoff;
+            synchronized (this) {
+                if (!retryableFailure) {
+                    backoff = CLOUD_AUTH_BACKOFF_MS;
+                } else if (net.kind == TransportKind.CELLULAR && attemptedUpload) {
+                    if (consecutiveCellularFailures < 1000) {
+                        consecutiveCellularFailures++;
+                    }
+                    backoff = cellularStallBackoffMs(consecutiveCellularFailures);
+                    nextCellularAllowedMonoMs = nowMonoMs + backoff;
+                    TlsHttpClient.cellularStalledHint = true;
+                } else if (skippedByCellularBackoff) {
+                    backoff = Math.max(CLOUD_QUEUE_RETRY_MS, nextCellularAllowedMonoMs - nowMonoMs);
+                } else {
+                    backoff = CLOUD_QUEUE_RETRY_MS;
+                }
+            }
+            int kb = Math.max(1, (pendingQueue.totalBytes() + 512) / 1024);
+            String locLabel = pendingQueue.isDiskBacked() ? "Spooled on disk" : "Queued in RAM";
             String queueMsg = String.format(
                     Locale.US,
-                    "Queued in RAM (%d drive%s, %d KB gz) \u2014 %s",
+                    "%s (%d drive%s, %d KB gz) \u2014 %s",
+                    locLabel,
                     Integer.valueOf(pendingQueue.size()),
                     pendingQueue.size() == 1 ? "" : "s",
                     Integer.valueOf(kb),
@@ -807,7 +903,7 @@ public final class AutoExportCoordinator {
                 lastNotice = queueMsg;
                 exportSeq++;
             }
-            if (recorder != null && head.attemptCount == 1) {
+            if (recorder != null && head.attemptCount == 1 && !skippedByCellularBackoff) {
                 recorder.recordExternalEvent(nowMonoMs, queueMsg);
             }
             return new ActionOutcome(false, anyCloudOk, true, anyUsbFallbackOk, lastTarget, queueMsg);

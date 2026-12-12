@@ -30,10 +30,20 @@ public final class HomeWifiDnsResolver implements TlsHttpClient.HostResolver {
     private final InetAddress localBindAddress;
     private final List<InetSocketAddress> servers;
     private final int timeoutMs;
+    private final int maxConsecutiveTimeouts;
 
     public HomeWifiDnsResolver(InetAddress localBindAddress, List<String> dnsServerIps, int timeoutMs) {
+        this(localBindAddress, dnsServerIps, timeoutMs, 0);
+    }
+
+    public HomeWifiDnsResolver(
+            InetAddress localBindAddress,
+            List<String> dnsServerIps,
+            int timeoutMs,
+            int maxConsecutiveTimeouts) {
         this.localBindAddress = localBindAddress;
         this.timeoutMs = Math.max(400, timeoutMs);
+        this.maxConsecutiveTimeouts = Math.max(0, maxConsecutiveTimeouts);
         List<InetSocketAddress> list = new ArrayList<InetSocketAddress>(6);
         if (dnsServerIps != null) {
             for (int i = 0; i < dnsServerIps.size(); i++) {
@@ -56,8 +66,17 @@ public final class HomeWifiDnsResolver implements TlsHttpClient.HostResolver {
             InetAddress localBindAddress,
             InetSocketAddress[] customEndpoints,
             int timeoutMs) {
+        this(localBindAddress, customEndpoints, timeoutMs, 0);
+    }
+
+    public HomeWifiDnsResolver(
+            InetAddress localBindAddress,
+            InetSocketAddress[] customEndpoints,
+            int timeoutMs,
+            int maxConsecutiveTimeouts) {
         this.localBindAddress = localBindAddress;
-        this.timeoutMs = Math.max(300, timeoutMs);
+        this.timeoutMs = Math.max(250, timeoutMs);
+        this.maxConsecutiveTimeouts = Math.max(0, maxConsecutiveTimeouts);
         List<InetSocketAddress> list = new ArrayList<InetSocketAddress>(
                 customEndpoints == null ? 0 : customEndpoints.length);
         if (customEndpoints != null) {
@@ -94,6 +113,7 @@ public final class HomeWifiDnsResolver implements TlsHttpClient.HostResolver {
         }
 
         IOException lastErr = null;
+        int consecutiveTimeouts = 0;
         for (int i = 0; i < servers.size(); i++) {
             InetSocketAddress srv = servers.get(i);
             int txId = RNG.nextInt(0xFFFF) & 0xFFFF;
@@ -103,8 +123,16 @@ public final class HomeWifiDnsResolver implements TlsHttpClient.HostResolver {
                 if (ans != null) {
                     return ans;
                 }
+                consecutiveTimeouts = 0;
+            } catch (SocketTimeoutException ste) {
+                lastErr = ste;
+                consecutiveTimeouts++;
+                if (maxConsecutiveTimeouts > 0 && consecutiveTimeouts >= maxConsecutiveTimeouts) {
+                    break;
+                }
             } catch (IOException e) {
                 lastErr = e;
+                consecutiveTimeouts = 0;
             }
         }
         if (lastErr != null) {
@@ -156,6 +184,9 @@ public final class HomeWifiDnsResolver implements TlsHttpClient.HostResolver {
             } catch (IOException tcpEx) {
                 throw udpErr != null ? udpErr : tcpEx;
             }
+        }
+        if (udpErr != null) {
+            throw udpErr;
         }
         return null;
     }

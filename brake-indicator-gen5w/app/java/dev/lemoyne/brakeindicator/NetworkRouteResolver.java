@@ -24,8 +24,10 @@ import java.util.Locale;
  */
 public final class NetworkRouteResolver {
 
+    public static final String MOD_ID = "brake-indicator-gen5w";
     public static final String WIFI_JSON_PATH = "/data/hmgapi/public/wifi.json";
     public static final String OPENLINK_NET_JSON_PATH = "/data/hmgapi/public/openlink-net.json";
+    public static final String MODS_NET_TXT_PATH = "/data/hmgapi/state/mods-net.txt";
     public static final String CELL_DNS_TXT_PATH = "/data/hmgapi/public/cell-dns.txt";
 
     public static final class RouteSnapshot {
@@ -34,6 +36,7 @@ public final class NetworkRouteResolver {
         public final String iface;
         public final String wlan0Ip;
         public final List<String> wlan0Dns;
+        public final boolean cellularAllowed;
         public final boolean hasCellularFallback;
 
         public RouteSnapshot(
@@ -42,6 +45,17 @@ public final class NetworkRouteResolver {
                 String iface,
                 String wlan0Ip,
                 List<String> wlan0Dns,
+                boolean hasCellularFallback) {
+            this(transport, isHomeWifi, iface, wlan0Ip, wlan0Dns, true, hasCellularFallback);
+        }
+
+        public RouteSnapshot(
+                AutoExportCoordinator.TransportInfo transport,
+                boolean isHomeWifi,
+                String iface,
+                String wlan0Ip,
+                List<String> wlan0Dns,
+                boolean cellularAllowed,
                 boolean hasCellularFallback) {
             this.transport = transport == null
                     ? new AutoExportCoordinator.TransportInfo(AutoExportCoordinator.TransportKind.NONE, "Offline")
@@ -52,12 +66,18 @@ public final class NetworkRouteResolver {
             this.wlan0Dns = wlan0Dns == null
                     ? Collections.<String>emptyList()
                     : Collections.unmodifiableList(new ArrayList<String>(wlan0Dns));
+            this.cellularAllowed = cellularAllowed;
             this.hasCellularFallback = hasCellularFallback;
         }
 
         public TlsHttpClient.BindOptions buildHomeWifiBindOptions(int dnsTimeoutMs) {
-            if (!isHomeWifi || wlan0Ip.isEmpty() || !HomeWifiDnsResolver.isIpv4Literal(wlan0Ip)) {
+            if (!isHomeWifi) {
                 return null;
+            }
+            if (wlan0Ip.isEmpty() || !HomeWifiDnsResolver.isIpv4Literal(wlan0Ip)) {
+                // In HMG-API native "home" fwmark mode (0x2951), kernel marks UID traffic into table 95
+                // and netd resolves via wlan0 even if wlan0Ip is not explicitly bound.
+                return !cellularAllowed ? new TlsHttpClient.BindOptions(null, null, transport.label) : null;
             }
             try {
                 InetAddress localAddr = InetAddress.getByName(wlan0Ip);
@@ -77,12 +97,13 @@ public final class NetworkRouteResolver {
         String procText = readTextFileSafe(new File("/proc/net/route"));
         String wifiJson = readTextFileSafe(new File(WIFI_JSON_PATH));
         String netJson = readTextFileSafe(new File(OPENLINK_NET_JSON_PATH));
+        String modsNetTxt = readTextFileSafe(new File(MODS_NET_TXT_PATH));
         String liveWlanIp = readInterfaceIpv4("wlan0");
-        List<String> dhcpDns = new ArrayList<String>(3);
+        List<String> dhcpDns = new ArrayList<String>(4);
         addValidIp(dhcpDns, readSystemProp("dhcp.wlan0.dns1"));
         addValidIp(dhcpDns, readSystemProp("dhcp.wlan0.dns2"));
         addValidIp(dhcpDns, readSystemProp("dhcp.wlan0.gateway"));
-        return evaluateRoute(procText, wifiJson, netJson, liveWlanIp, dhcpDns);
+        return evaluateRoute(procText, wifiJson, netJson, modsNetTxt, liveWlanIp, dhcpDns);
     }
 
     public static RouteSnapshot evaluateRoute(
@@ -91,16 +112,41 @@ public final class NetworkRouteResolver {
             String openlinkNetJsonText,
             String liveWlan0Ip,
             List<String> extraWlan0Dns) {
-        String hmgNetMode = "";
+        return evaluateRoute(procNetRouteText, wifiJsonText, openlinkNetJsonText, "", liveWlan0Ip, extraWlan0Dns);
+    }
+
+    public static RouteSnapshot evaluateRoute(
+            String procNetRouteText,
+            String wifiJsonText,
+            String openlinkNetJsonText,
+            String modsNetTxt,
+            String liveWlan0Ip,
+            List<String> extraWlan0Dns) {
+        String hmgNetMode = extractModModeFromModsNet(modsNetTxt, MOD_ID);
         String daemonWlanIp = "";
         String daemonWifiState = "";
-        List<String> dnsList = new ArrayList<String>(4);
+        boolean hasRule905Field = false;
+        boolean rule905Active = true;
+        List<String> dnsList = new ArrayList<String>(6);
         if (openlinkNetJsonText != null && !openlinkNetJsonText.trim().isEmpty()) {
             try {
                 JSONObject netObj = new JSONObject(openlinkNetJsonText);
-                hmgNetMode = netObj.optString("netMode", "").trim().toLowerCase(Locale.US);
+                if (hmgNetMode.isEmpty()) {
+                    JSONObject modModes = netObj.optJSONObject("modModes");
+                    if (modModes != null) {
+                        hmgNetMode = modModes.optString(MOD_ID, "").trim().toLowerCase(Locale.US);
+                    }
+                    if (hmgNetMode.isEmpty()) {
+                        hmgNetMode = netObj.optString("netMode", "").trim().toLowerCase(Locale.US);
+                    }
+                }
                 daemonWlanIp = netObj.optString("wlan0Ip", "").trim();
                 daemonWifiState = netObj.optString("homeWifiState", "").trim().toLowerCase(Locale.US);
+                Object r905 = netObj.opt("rule905Active");
+                if (r905 != null && r905 != JSONObject.NULL) {
+                    hasRule905Field = true;
+                    rule905Active = netObj.optBoolean("rule905Active", false);
+                }
                 addValidIp(dnsList, netObj.optString("wlan0Dns1", ""));
                 addValidIp(dnsList, netObj.optString("wlan0Dns2", ""));
                 addValidIp(dnsList, netObj.optString("wlan0Gw", ""));
@@ -121,12 +167,23 @@ public final class NetworkRouteResolver {
         if ("192.168.0.1".equals(rawWlanIp)) {
             apHijacked = true;
         }
-        String effectiveWlanIp = apHijacked ? "" : rawWlanIp;
-        if (dnsList.isEmpty() && HomeWifiDnsResolver.isIpv4Literal(effectiveWlanIp)) {
-            int lastDot = effectiveWlanIp.lastIndexOf('.');
-            if (lastDot > 0) {
-                addValidIp(dnsList, effectiveWlanIp.substring(0, lastDot + 1) + "1");
+        String effectiveWlanIp;
+        if (apHijacked || (cellularAllowed && hasRule905Field && !rule905Active)) {
+            effectiveWlanIp = "";
+        } else {
+            effectiveWlanIp = rawWlanIp;
+        }
+        if (HomeWifiDnsResolver.isIpv4Literal(effectiveWlanIp)) {
+            if (dnsList.isEmpty()) {
+                int lastDot = effectiveWlanIp.lastIndexOf('.');
+                if (lastDot > 0) {
+                    addValidIp(dnsList, effectiveWlanIp.substring(0, lastDot + 1) + "1");
+                }
             }
+            // Append public resolvers last so wlan0-bound Home Wi-Fi DNS (table 95, 0 LTE bytes)
+            // still succeeds if dhcp.wlan0.dns1 is empty and the LAN gateway does not proxy DNS.
+            addValidIp(dnsList, "1.1.1.1");
+            addValidIp(dnsList, "8.8.8.8");
         }
 
         String wifiState = "";
@@ -189,6 +246,7 @@ public final class NetworkRouteResolver {
                     "wlan0",
                     effectiveWlanIp,
                     dnsList,
+                    cellularAllowed,
                     hasCellBackup);
         }
 
@@ -201,6 +259,7 @@ public final class NetworkRouteResolver {
                     bestIface,
                     effectiveWlanIp,
                     dnsList,
+                    cellularAllowed,
                     hasCellBackup);
         }
 
@@ -213,26 +272,70 @@ public final class NetworkRouteResolver {
                     bestIface,
                     "",
                     Collections.<String>emptyList(),
+                    true,
                     true);
         }
 
+        String offlineLabel = (!cellularAllowed && "home".equals(hmgNetMode))
+                ? "Offline (Home Wi-Fi only)"
+                : "Offline";
         return new RouteSnapshot(
-                new AutoExportCoordinator.TransportInfo(AutoExportCoordinator.TransportKind.NONE, "Offline"),
+                new AutoExportCoordinator.TransportInfo(AutoExportCoordinator.TransportKind.NONE, offlineLabel),
                 false,
                 "",
                 "",
                 Collections.<String>emptyList(),
+                cellularAllowed,
                 false);
     }
 
+    static String extractModModeFromModsNet(String modsNetTxt, String targetModId) {
+        if (modsNetTxt == null || modsNetTxt.isEmpty() || targetModId == null || targetModId.isEmpty()) {
+            return "";
+        }
+        String[] lines = modsNetTxt.split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i].trim();
+            int sp = line.indexOf(' ');
+            if (sp <= 0 || sp >= line.length() - 1) continue;
+            String mode = line.substring(0, sp).trim().toLowerCase(Locale.US);
+            String id = line.substring(sp + 1).trim();
+            if (targetModId.equals(id) && ("home".equals(mode) || "allow".equals(mode) || "block".equals(mode))) {
+                return mode;
+            }
+        }
+        return "";
+    }
+
+    static List<String> selectFastCellularProbeServers(List<String> fullChain) {
+        if (fullChain == null || fullChain.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> ordered = new ArrayList<String>(fullChain.size());
+        addValidIp(ordered, fullChain.get(0));
+        if (fullChain.contains("1.1.1.1")) {
+            addValidIp(ordered, "1.1.1.1");
+        }
+        for (int i = 1; i < fullChain.size(); i++) {
+            addValidIp(ordered, fullChain.get(i));
+        }
+        return ordered;
+    }
+
     public static TlsHttpClient.HostResolver buildSystemCellularFallbackResolver(int dnsTimeoutMs) {
+        RouteSnapshot active = resolveActiveRoute();
+        if (!active.cellularAllowed || active.isHomeWifi) {
+            return null;
+        }
         String procText = readTextFileSafe(new File("/proc/net/route"));
         String cellDnsTxt = readTextFileSafe(new File(CELL_DNS_TXT_PATH));
-        List<String> servers = collectCellularDnsServers("rmnet0", cellDnsTxt, procText, true);
+        String cellIface = (active.iface != null && !active.iface.isEmpty()) ? active.iface : "rmnet0";
+        List<String> servers = selectFastCellularProbeServers(
+                collectCellularDnsServers(cellIface, cellDnsTxt, procText, true));
         if (servers.isEmpty()) {
             return null;
         }
-        return new HomeWifiDnsResolver(null, servers, Math.min(Math.max(400, dnsTimeoutMs), 1500));
+        return new HomeWifiDnsResolver(null, servers, Math.min(Math.max(400, dnsTimeoutMs), 1000), 2);
     }
 
     public static List<String> collectCellularDnsServers(

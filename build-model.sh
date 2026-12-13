@@ -90,6 +90,8 @@ javac --release 8 -Xlint:-options -cp "$CLIENT_JAR" -d "$W/host_classes" \
     "$SRC/TelemetryRecorder.java" \
     "$SRC/UsbExporter.java" \
     "$SRC/PinnedRoots.java" \
+    "$SRC/HomeWifiDnsResolver.java" \
+    "$SRC/NetworkRouteResolver.java" \
     "$SRC/TlsHttpClient.java" \
     "$SRC/TarGzArchive.java" \
     "$SRC/CloudUploadConfig.java" \

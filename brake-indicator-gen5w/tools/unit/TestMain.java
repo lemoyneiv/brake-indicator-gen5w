@@ -110,6 +110,7 @@ public final class TestMain {
         testModel202611192ElectronicStandstillAndFastHubL1L2Calibration();
         testModel202611201PreSccL1FixedL1SelfClearAndTurnOutGuard();
         testModel202611221FixedL1GradeHysteresisWotSettleAndIebRollback();
+        testModel202612121FixedL1AutoHoldOffIebBlendAndLowSpdScc();
         testIndicatorConfigModesAndLegacyCompatibility();
         testBrakeEvaluatorCachedSpeedAndObdModes();
         testBrakeEvaluatorLegacyHub650msPollAlignment();
@@ -4260,8 +4261,8 @@ public final class TestMain {
             byte[] jarV2 = compileAndSignTestModelJar(
                     workDir,
                     "TestOtaModelV2",
-                    "2026.11.99.2",
-                    2026119902L,
+                    "2099.11.99.2",
+                    2099119902L,
                     1,
                     1,
                     "if (in != null && in.speedKmh != null && in.speedKmh.floatValue() >= 40.0f"
@@ -4277,8 +4278,8 @@ public final class TestMain {
             byte[] jarV3Usb = compileAndSignTestModelJar(
                     workDir,
                     "TestOtaModelV3Usb",
-                    "2026.11.99.3",
-                    2026119903L,
+                    "2099.11.99.3",
+                    2099119903L,
                     1,
                     1,
                     "if (in != null && in.speedKmh != null && in.speedKmh.floatValue() >= 40.0f"
@@ -4295,8 +4296,8 @@ public final class TestMain {
             byte[] jarFaultyV4 = compileAndSignTestModelJar(
                     workDir,
                     "TestFaultyModelV4",
-                    "2026.11.99.4",
-                    2026119904L,
+                    "2099.11.99.4",
+                    2099119904L,
                     1,
                     1,
                     "if (in != null && in.speedKmh != null && in.speedKmh.floatValue() >= 110.0f) {\n"
@@ -4309,8 +4310,8 @@ public final class TestMain {
                     jarV2, BrakeModel.HOST_MODEL_API_VERSION, trustedUuid, trustedPubB64);
             eq("v0.9.0 valid ECDSA-signed OTA jar verifies cleanly",
                     Boolean.TRUE,
-                    Boolean.valueOf(okVer.ok && "2026.11.99.2".equals(okVer.modelVersion)
-                            && okVer.modelSeq == 2026119902L));
+                    Boolean.valueOf(okVer.ok && "2099.11.99.2".equals(okVer.modelVersion)
+                            && okVer.modelSeq == 2099119902L));
 
             // Wrong author keypair -> rejected
             ModelBundleVerifier.VerifiedBundle wrongKeyVer = ModelBundleVerifier.verifyBundle(
@@ -4332,7 +4333,7 @@ public final class TestMain {
 
             // Tampered manifest.json -> ECDSA signature verification fails
             byte[] tamperedManJar = replaceZipEntryText(
-                    jarV2, ModelBundleVerifier.MANIFEST_ENTRY, "2026119902", "2026119999");
+                    jarV2, ModelBundleVerifier.MANIFEST_ENTRY, "2099119902", "2099119999");
             ModelBundleVerifier.VerifiedBundle badSigVer = ModelBundleVerifier.verifyBundle(
                     tamperedManJar, BrakeModel.HOST_MODEL_API_VERSION, trustedUuid, trustedPubB64);
             eq("v0.9.0 modified manifest.json rejected by ECDSA P-256 signature",
@@ -4360,7 +4361,7 @@ public final class TestMain {
             Map<String, byte[]> dummyPayload = new LinkedHashMap<String, byte[]>();
             dummyPayload.put("classes.dex", makeValidDexStub());
             byte[] badPkgJar = ModelBundleVerifier.buildSignedModelJar(
-                    dummyPayload, "2026.11.99.9", 2026119909L, 1, 1,
+                    dummyPayload, "2099.11.99.9", 2099119909L, 1, 1,
                     "dev.lemoyne.brakeindicator.BrakeEvaluator", trustedPriv, trustedPub);
             ModelBundleVerifier.VerifiedBundle badPkgVer = ModelBundleVerifier.verifyBundle(
                     badPkgJar, BrakeModel.HOST_MODEL_API_VERSION, trustedUuid, trustedPubB64);
@@ -4376,7 +4377,7 @@ public final class TestMain {
             TlsHttpClient tlsClient = new TlsHttpClient(5000, 10000, Collections.singletonList(srvCert), false);
 
             MockOtaHttpsServer otaSrv = new MockOtaHttpsServer(sslCtx);
-            otaSrv.setPublishedModel("2026.11.99.2", 2026119902L, "\"etag-v2\"", jarV2);
+            otaSrv.setPublishedModel("2099.11.99.2", 2099119902L, "\"etag-v2\"", jarV2);
 
             try {
                 File appFiles = new File(workDir, "app-files");
@@ -4403,14 +4404,14 @@ public final class TestMain {
                 // Automatic Park check downloads, verifies ECDSA, self-tests, and hot-swaps to v2
                 ModelManager.UpdateOutcome up1 = mgr.checkForUpdate(
                         false, cfg, lteNet, Collections.<String>emptyList(), rec, 10_000L);
-                eq("v0.9.0 auto Park check hot-swaps to signed OTA 2026.11.99.2 over TLS 1.2",
+                eq("v0.9.0 auto Park check hot-swaps to signed OTA 2099.11.99.2 over TLS 1.2",
                         Boolean.TRUE,
                         Boolean.valueOf(up1.ok && up1.updated && up1.activeIsOta
-                                && "2026.11.99.2".equals(up1.activeVersion)));
+                                && "2099.11.99.2".equals(up1.activeVersion)));
                 eq("v0.9.0 public ota fetch sends zero Authorization token",
                         "", otaSrv.lastAuthHeader);
-                eq("v0.9.0 badge updates to 2026.11.99.2 (OTA)",
-                        "2026.11.99.2 (OTA)", mgr.getActiveModelBadge());
+                eq("v0.9.0 badge updates to 2099.11.99.2 (OTA)",
+                        "2099.11.99.2 (OTA)", mgr.getActiveModelBadge());
 
                 // Verify live 50ms tick executes the hot-swapped OTA plugin bytecode
                 BrakeEvaluator.Snapshot snapV2 = mgr.evaluateTick(
@@ -4429,16 +4430,16 @@ public final class TestMain {
                 // Verify summary & cloud commit message stamp the active OTA model version
                 TelemetryRecorder.ExportPayload exp = rec.snapshotForExport(
                         cfg, "Standby", "OK (20Hz)", null, "SHIFT_TO_PARK");
-                eq("v0.9.0 ExportPayload records activeModelTag=2026.11.99.2-ota",
-                        "2026.11.99.2-ota", exp.activeModelTag);
+                eq("v0.9.0 ExportPayload records activeModelTag=2099.11.99.2-ota",
+                        "2099.11.99.2-ota", exp.activeModelTag);
                 eq("v0.9.0 summary stamps Active Brake Model (OTA + seq + sha256)",
                         Boolean.TRUE,
-                        Boolean.valueOf(exp.summary.contains("Active Brake Model  : 2026.11.99.2 (OTA, seq=2026119902, sha256=")));
+                        Boolean.valueOf(exp.summary.contains("Active Brake Model  : 2099.11.99.2 (OTA, seq=2099119902, sha256=")));
                 PendingUploadQueue.QueuedDrive qd = PendingUploadQueue.packageDrive(
                         exp, rec.scoreSnapshot(), AutoExportCoordinator.Trigger.SHIFT_TO_PARK, 1700000000000L);
-                eq("v0.9.0 cloud upload commitMessage includes model=2026.11.99.2-ota",
+                eq("v0.9.0 cloud upload commitMessage includes model=2099.11.99.2-ota",
                         Boolean.TRUE,
-                        Boolean.valueOf(qd.commitMessage.contains("model=2026.11.99.2-ota")));
+                        Boolean.valueOf(qd.commitMessage.contains("model=2099.11.99.2-ota")));
 
                 // Second automatic Park check 60s later is throttled in RAM with zero HTTP traffic
                 int reqBeforeCooldown = otaSrv.latestGetCount;
@@ -4472,40 +4473,40 @@ public final class TestMain {
                         trustedPubB64);
                 rebootedMgr.initFromDisk(rec, 82_000L);
                 eq("v0.9.0 rebooted ModelManager reloads verified OTA model from disk",
-                        "2026.11.99.2 (OTA)", rebootedMgr.getActiveModelBadge());
+                        "2099.11.99.2 (OTA)", rebootedMgr.getActiveModelBadge());
 
                 // 4. Offline signed USB .jar import + manual long-press resetToBuiltIn
                 File usbRoot = new File(workDir, "usb0");
                 File usbBiDir = new File(usbRoot, UsbExporter.SUBFOLDER);
                 usbBiDir.mkdirs();
-                Files.write(new File(usbBiDir, "brake-model-2026.11.99.3.jar").toPath(), jarV3Usb);
+                Files.write(new File(usbBiDir, "brake-model-2099.11.99.3.jar").toPath(), jarV3Usb);
 
                 AutoExportCoordinator.TransportInfo offlineNet = new AutoExportCoordinator.TransportInfo(
                         AutoExportCoordinator.TransportKind.NONE, "Offline");
                 ModelManager.UpdateOutcome usbUp = mgr.checkForUpdate(
                         true, cfg, offlineNet, Collections.singletonList(usbRoot.getAbsolutePath()), rec, 90_000L);
-                eq("v0.9.0 offline manual Update Model imports signed USB brake-model-2026.11.99.3.jar",
+                eq("v0.9.0 offline manual Update Model imports signed USB brake-model-2099.11.99.3.jar",
                         Boolean.TRUE,
-                        Boolean.valueOf(usbUp.ok && usbUp.updated && "2026.11.99.3".equals(usbUp.activeVersion)));
+                        Boolean.valueOf(usbUp.ok && usbUp.updated && "2099.11.99.3".equals(usbUp.activeVersion)));
                 File modelsFolder = new File(appFiles, "models");
                 eq("v0.9.0 older cached v2 jar pruned after v3 activation",
                         Boolean.FALSE,
-                        Boolean.valueOf(new File(modelsFolder, "brake-model-2026119902.jar").exists()));
+                        Boolean.valueOf(new File(modelsFolder, "brake-model-2099119902.jar").exists()));
 
                 ModelManager.UpdateOutcome resetOut = mgr.resetToBuiltIn(rec, 95_000L);
                 eq("v0.9.0 long-press resetToBuiltIn restores built-in model and clears models dir",
                         Boolean.TRUE,
                         Boolean.valueOf(resetOut.ok && resetOut.updated && !mgr.isActiveOta()
                                 && expectedBuiltInBadge.equals(mgr.getActiveModelBadge())
-                                && !new File(modelsFolder, "brake-model-2026119903.jar").exists()));
+                                && !new File(modelsFolder, "brake-model-2099119903.jar").exists()));
 
                 // 5. Runtime watchdog: catches mid-drive exception on the exact same tick, reverts, & quarantines
-                otaSrv.setPublishedModel("2026.11.99.4", 2026119904L, "\"etag-v4\"", jarFaultyV4);
+                otaSrv.setPublishedModel("2099.11.99.4", 2099119904L, "\"etag-v4\"", jarFaultyV4);
                 ModelManager.UpdateOutcome upFaulty = mgr.checkForUpdate(
                         true, cfg, lteNet, Collections.<String>emptyList(), rec, 100_000L);
                 eq("v0.9.0 TestFaultyModelV4 passes 6-tick self-test (<100 km/h) and activates",
                         Boolean.TRUE,
-                        Boolean.valueOf(upFaulty.ok && upFaulty.updated && "2026.11.99.4".equals(upFaulty.activeVersion)));
+                        Boolean.valueOf(upFaulty.ok && upFaulty.updated && "2099.11.99.4".equals(upFaulty.activeVersion)));
 
                 // Trigger 115 km/h + 14 bar foot brake -> faulty model throws, watchdog falls back on same tick!
                 BrakeEvaluator.Snapshot rescuedSnap = mgr.evaluateTick(
@@ -4526,7 +4527,7 @@ public final class TestMain {
                         Boolean.TRUE,
                         Boolean.valueOf(!mgr.isActiveOta()
                                 && expectedBuiltInBadge.equals(mgr.getActiveModelBadge())
-                                && !new File(modelsFolder, "brake-model-2026119904.jar").exists()));
+                                && !new File(modelsFolder, "brake-model-2099119904.jar").exists()));
 
                 ModelManager.UpdateOutcome retryQuarantined = mgr.checkForUpdate(
                         true, cfg, lteNet, Collections.<String>emptyList(), rec, 110_000L);
@@ -4535,14 +4536,14 @@ public final class TestMain {
                         Boolean.valueOf(!retryQuarantined.updated
                                 && retryQuarantined.message.contains("quarantined")));
 
-                // 6. Automatic cached OTA retirement when a newer full APK (seq=2026120101) is installed
+                // 6. Automatic cached OTA retirement when a newer full APK (seq=2099120101) is installed
                 modelsFolder.mkdirs();
-                File staleCachedJar = new File(modelsFolder, "brake-model-2026119902.jar");
+                File staleCachedJar = new File(modelsFolder, "brake-model-2099119902.jar");
                 Files.write(staleCachedJar.toPath(), jarV2);
                 BrakeModel newerBuiltIn = new BrakeModel() {
                     private final BrakeEvaluator delegate = new BrakeEvaluator();
-                    @Override public String modelVersion() { return "2026.12.01.1"; }
-                    @Override public long modelSeq() { return 2026120101L; }
+                    @Override public String modelVersion() { return "2099.12.01.1"; }
+                    @Override public long modelSeq() { return 2099120101L; }
                     @Override public int modelApiVersion() { return BrakeModel.HOST_MODEL_API_VERSION; }
                     @Override
                     public BrakeEvaluator.Snapshot evaluate(
@@ -4566,7 +4567,7 @@ public final class TestMain {
                 eq("v0.9.0 newer full APK automatically retires and deletes older cached OTA jar",
                         Boolean.TRUE,
                         Boolean.valueOf(!upgradedApkMgr.isActiveOta()
-                                && "2026.12.01.1 (builtin)".equals(upgradedApkMgr.getActiveModelBadge())
+                                && "2099.12.01.1 (builtin)".equals(upgradedApkMgr.getActiveModelBadge())
                                 && !staleCachedJar.exists()));
             } finally {
                 otaSrv.close();
@@ -5349,8 +5350,8 @@ public final class TestMain {
     private static void testModel202611221FixedL1GradeHysteresisWotSettleAndIebRollback() {
         IndicatorConfig cfg = IndicatorConfig.defaults();
         BrakeEvaluator ev = new BrakeEvaluator();
-        eq("model 2026.11.22.1 version and seq constants",
-                "2026.11.22.1/2026112201",
+        eq("builtin model version and seq match active BUILTIN constants (2026.11.22.1 suite)",
+                BrakeEvaluator.BUILTIN_MODEL_VERSION + "/" + BrakeEvaluator.BUILTIN_MODEL_SEQ,
                 ev.modelVersion() + "/" + ev.modelSeq());
 
         long t = 10_000L;
@@ -5482,6 +5483,317 @@ public final class TestMain {
         eq("2026.11.22.1 hydraulic brake latch within <=750 ms rolls IEB pre-brake promotion back to L1",
                 "1/false/BRAKE_PRESSURE",
                 snap.inferredRegenLevel + "/" + snap.autoRegenActive + "/" + snap.modelSource);
+    }
+
+    private static void testModel202612121FixedL1AutoHoldOffIebBlendAndLowSpdScc() {
+        IndicatorConfig cfg = IndicatorConfig.defaults();
+        BrakeEvaluator ev = new BrakeEvaluator();
+        eq("model 2026.12.12.1 version and seq constants",
+                "2026.12.12.1/2026121201",
+                ev.modelVersion() + "/" + ev.modelSeq());
+
+        long t = 10_000L;
+        BrakeEvaluator.Snapshot snap = null;
+
+        // 1. Confirm fixed L1 via 2 settled ~0.62 m/s^2 coasts on 20 Hz fast Hub
+        float rawSpd;
+        for (int c = 0; c < 2; c++) {
+            for (int i = 0; i < 14; i++) {
+                t += 50L;
+                ev.evaluate(cfg, new BrakeEvaluator.Input(
+                        t, Float.valueOf(0.0f), Float.valueOf(60.0f), Float.valueOf(16.0f), Float.valueOf(0.0f),
+                        Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                        BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+            }
+            rawSpd = 60.0f;
+            for (int i = 0; i < 44; i++) {
+                t += 50L;
+                rawSpd -= 0.120f;
+                float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+                snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                        t, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                        Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                        BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+            }
+        }
+        eq("2026.12.12.1 establishes fixed L1 baseline", "1/false",
+                snap.inferredRegenLevel + "/" + snap.autoRegenActive);
+
+        // 2. Fixed L1 steep uphill zero-pressure lift-off (~1.55 m/s^2 < 1.95 m/s^2) stays OFF,
+        //    while 0.20 bar cooperative IEB foot braking (>= 5 km/h, >= 0.95 m/s^2) illuminates BRAKE_PRESSURE
+        rawSpd = 46.0f;
+        for (int i = 0; i < 10; i++) {
+            t += 50L;
+            ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(rawSpd), Float.valueOf(20.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        for (int i = 0; i < 18; i++) { // 0.9s steep uphill lift-off (~1.55 m/s^2, 0.0 bar)
+            t += 50L;
+            rawSpd -= 0.280f;
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.12.1 fixed L1 zero-pressure ~1.55 m/s^2 uphill lift-off stays OFF",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // Apply 0.20 bar light foot brake during >= 0.95 m/s^2 decel -> cooperativeIebBlend lights BRAKE_PRESSURE!
+        t += 50L;
+        rawSpd -= 0.240f;
+        snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                t, Float.valueOf(0.20f), Float.valueOf(Math.round(rawSpd / 0.8f) * 0.8f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        eq("2026.12.12.1 fixed L1 0.20 bar cooperative IEB blend illuminates BRAKE_PRESSURE",
+                "true/BRAKE_PRESSURE", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // 3. Post-foot-brake REGEN_DECEL bleed suppression in fixed L1 (extended 1400 ms settle window,
+        //    and highDecelAutoRegenContinuation does NOT bypass fixed L1):
+        rawSpd = 52.0f;
+        for (int i = 0; i < 14; i++) {
+            t += 50L;
+            rawSpd -= 0.400f; // 2.2 m/s^2 foot brake
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(3.2f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        for (int i = 0; i < 20; i++) { // 1.0s (< 1.4s) after brake pedal lift with lingering ~2.1 m/s^2 decel
+            t += 50L;
+            rawSpd -= 0.380f;
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.12.1 fixed L1 post-foot-brake lift suppresses REGEN_DECEL bleed within 1.4s",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // 4. Unconfirmed Auto-Hold OFF fast-hub standstill suppression, stationary 0.30 bar hold,
+        //    postStopCreepBleed (moving vs stationary wobble), and Auto-Hold confirmation after >= 2.4s:
+        rawSpd = 12.0f;
+        for (int i = 0; i < 24; i++) {
+            t += 50L;
+            rawSpd = Math.max(0.0f, rawSpd - 0.55f);
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(6.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.valueOf(qSpd >= 2.4f), Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        // Release foot brake completely (0.0 bar) at 0 km/h before Auto-Hold is ever confirmed -> OFF immediately!
+        for (int i = 0; i < 10; i++) {
+            t += 50L;
+            snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.12.1 fast-hub unconfirmed Auto-Hold OFF extinguishes immediately on pedal release",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // Resting 0.30 bar at 0 km/h (stationaryFootHold) re-latches BRAKE_PRESSURE!
+        t += 50L;
+        snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                t, Float.valueOf(0.30f), Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Float.valueOf(75.0f),
+                BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        eq("2026.12.12.1 stationary 0.30 bar foot hold at 0 km/h illuminates BRAKE_PRESSURE",
+                "true/BRAKE_PRESSURE", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // Press 5.0 bar at stop, then check moving=false 0.8 km/h wobble at 0.30 bar stays latched
+        // vs moving=true 2.4 km/h forward creep launch at 0.50 bar (< 0.66 bar) releases via postStopCreepBleed!
+        for (int i = 0; i < 6; i++) {
+            t += 50L;
+            ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(5.0f), Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        for (int i = 0; i < 4; i++) {
+            t += 50L;
+            snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.30f), Float.valueOf(0.8f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.12.1 non-moving 0.8 km/h wobble at 0.30 bar stays BRAKE_PRESSURE",
+                "true/BRAKE_PRESSURE", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // Forward creep launch (moving=true, 0.8 -> 2.4 km/h, decel <= -0.15) at 0.50 bar releases IEB bleed!
+        t += 50L;
+        ev.evaluate(cfg, new BrakeEvaluator.Input(
+                t, Float.valueOf(0.70f), Float.valueOf(1.6f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        t += 50L;
+        snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                t, Float.valueOf(0.50f), Float.valueOf(2.4f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        eq("2026.12.12.1 post-stop forward creep launch (moving=true, 0.50 bar) releases IEB bleed",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // Sit stationary at 0 km/h, 0.0 bar for 2.6s -> confirms Auto-Hold ON and latches STANDSTILL_HOLD;
+        // then after moving and stopping again, Auto-Hold now holds immediately on pedal release!
+        for (int i = 0; i < 52; i++) {
+            t += 50L;
+            snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.12.1 >=2.4s zero-pressure standstill confirms Auto-Hold ON and latches STANDSTILL_HOLD",
+                "true/STANDSTILL_HOLD", snap.modelIlluminated + "/" + snap.modelSource);
+        for (int i = 0; i < 16; i++) {
+            t += 50L;
+            ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(8.0f), Float.valueOf(18.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        for (int i = 0; i < 12; i++) {
+            t += 50L;
+            ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(5.0f), Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        t += 50L;
+        snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                t, Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Float.valueOf(75.0f),
+                BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        eq("2026.12.12.1 subsequent stop after Auto-Hold confirmed holds STANDSTILL_HOLD immediately",
+                "true/STANDSTILL_HOLD", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // 5. Low-speed stop-and-go SCC tracking (5.5..10 km/h): zero-pedal acceleration from 6.4 -> 11.2 km/h in L1
+        for (int i = 0; i < 10; i++) {
+            t += 50L;
+            ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(6.4f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        rawSpd = 6.4f;
+        for (int i = 0; i < 40; i++) {
+            t += 50L;
+            rawSpd += 0.14f; // ~-0.78 m/s^2 smooth SCC creep-up 6.4 -> 12.0 km/h
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.12.1 low-speed zero-pedal acceleration (6.4 -> 12 km/h) latches SCC",
+                Boolean.TRUE, Boolean.valueOf(snap.sccActive));
+
+        // 6. Highway UNKNOWN -> L2 guard (>= 1.12 m/s^2 required at >= 69.5 km/h),
+        //    cornering |steer|>=58 deg Signature A guard, and sub-i-Pedal highwayNeutralCruise guard:
+        BrakeEvaluator hwyEv = new BrakeEvaluator();
+        long th = 10_000L;
+        for (int i = 0; i < 16; i++) {
+            th += 50L;
+            hwyEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    th, Float.valueOf(0.0f), Float.valueOf(88.0f), Float.valueOf(20.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, th));
+        }
+        rawSpd = 88.0f;
+        for (int i = 0; i < 40; i++) {
+            th += 50L;
+            rawSpd -= 0.210f; // ~1.16 m/s^2 total -> ~1.00 m/s^2 motor decel (< 1.12 m/s^2 highway UNKNOWN->L2 floor)
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = hwyEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    th, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, th));
+        }
+        eq("2026.12.12.1 highway 85 km/h ~1.00 m/s^2 motor-decel initial coast classifies L1 (not false L2)",
+                "1/false", snap.inferredRegenLevel + "/" + snap.modelIlluminated);
+
+        // Cornering scrub at |steer|=80 deg must not promote L1 -> L2:
+        rawSpd = 44.0f;
+        for (int i = 0; i < 44; i++) {
+            th += 50L;
+            rawSpd -= 0.260f;
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = hwyEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    th, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(80.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, th));
+        }
+        eq("2026.12.12.1 |steer|=80 deg cornering coast does not false-promote L1 -> L2",
+                Integer.valueOf(BrakeEvaluator.REGEN_LEVEL_1), Integer.valueOf(snap.inferredRegenLevel));
+
+        // Sub-i-Pedal cruise from UNKNOWN (58 km/h @ 9.5% pedal for 1.5s) blocks false highwayNeutralCruise i-Pedal at 56.3 km/h @ 27.8%:
+        BrakeEvaluator subIpEv = new BrakeEvaluator();
+        long ts = 10_000L;
+        for (int i = 0; i < 32; i++) {
+            ts += 50L;
+            subIpEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    ts, Float.valueOf(0.0f), Float.valueOf(58.0f), Float.valueOf(9.5f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, ts));
+        }
+        for (int i = 0; i < 64; i++) { // 3.2s at 56.3 km/h @ 27.8% (uphill L1 cruise)
+            ts += 50L;
+            snap = subIpEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    ts, Float.valueOf(0.0f), Float.valueOf(56.3f), Float.valueOf(27.8f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, ts));
+        }
+        eq("2026.12.12.1 prior sub-i-Pedal cruise blocks false UNKNOWN -> i-Pedal at 56.3 km/h",
+                Integer.valueOf(BrakeEvaluator.REGEN_LEVEL_UNKNOWN), Integer.valueOf(snap.inferredRegenLevel));
+
+        // 7. Highway L2 (>= 70 km/h) settledL2Taper immediately releases REGEN_DECEL below 0.85 m/s^2:
+        BrakeEvaluator l2Ev = new BrakeEvaluator();
+        long t2 = 10_000L;
+        rawSpd = 52.0f;
+        for (int i = 0; i < 44; i++) { // lock L2 at urban speed (~1.18 m/s^2)
+            t2 += 50L;
+            rawSpd -= 0.220f;
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t2, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t2));
+        }
+        eq("2026.12.12.1 urban coast locks L2", Integer.valueOf(BrakeEvaluator.REGEN_LEVEL_2), Integer.valueOf(snap.inferredRegenLevel));
+        for (int i = 0; i < 24; i++) {
+            t2 += 50L;
+            l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t2, Float.valueOf(0.0f), Float.valueOf(78.0f), Float.valueOf(25.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t2));
+        }
+        rawSpd = 78.0f;
+        for (int i = 0; i < 10; i++) { // 0.50s ~1.39 m/s^2 latch at 77 km/h
+            t2 += 50L;
+            rawSpd -= 0.250f;
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t2, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t2));
+        }
+        for (int i = 0; i < 16; i++) { // 0.80s taper at ~0.55 m/s^2 (~0.47 m/s^2 motor decel, 1.30s < 1.50s)
+            t2 += 50L;
+            rawSpd -= 0.100f;
+            float qSpd = Math.round(rawSpd / 0.8f) * 0.8f;
+            snap = l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t2, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t2));
+        }
+        eq("2026.12.12.1 highway >=70 km/h L2 taper below 0.85 m/s^2 releases REGEN_DECEL immediately",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
     }
 
     private static byte[] makeValidDexStub() {

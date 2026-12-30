@@ -47,10 +47,10 @@ public final class ModelBundleVerifier {
     public static final String REQUIRED_MODEL_PKG_PREFIX = "dev.lemoyne.brakeindicator.model.";
 
     /** Author ECDSA P-256 identity matching the mod's HMG-API signing key (MOD_KEY). */
-    public static final String PINNED_AUTHOR_UUID = "28ad71e0-07c0-8e61-8bf3-380cc71f9280";
+    public static final String PINNED_AUTHOR_UUID = "5aa22839-7070-8177-9660-14941b7463c5";
     public static final String PINNED_AUTHOR_PUBKEY_B64 =
-            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGtp1xjP0nZnDLZkeViOZC4TAuwR3"
-            + "22bqowfNyxd6Xc9j6a6l+RBy2CNL6CPYJEaROBUm1CbToOKiSfudu5wQXg==";
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENyba6yr9SyNPhwsrbyQFUj4fjttf"
+            + "2oS1cA5MKyI8wWc3kqogxnRx8syHtDzCm+L0d/wsw0Q8gV4ddCJPmEWedA==";
 
     /** Strict size bounds (~16 KB typical bundle) to prevent zip bombs or RAM exhaustion. */
     public static final int MAX_BUNDLE_BYTES = 512 * 1024;

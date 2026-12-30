@@ -200,7 +200,7 @@ JAR_SHA256=$(java -cp "$W/host_classes:$CLIENT_JAR" \
     sign "$W/payload" "$OUT_JAR" "$META_JSON" "$ENTRY_CLASS" "$HMGAPI_KEY")
 
 KEY_UUID=$(java -cp "$HMGAPI_SDK/lib/hmgapi-engine.jar" hmgapi.engine.Signing uuid "${HMGAPI_KEY}.pub")
-PINNED_UUID="28ad71e0-07c0-8e61-8bf3-380cc71f9280"
+PINNED_UUID="5aa22839-7070-8177-9660-14941b7463c5"
 
 if [ "$KEY_UUID" = "$PINNED_UUID" ] || [ "${REQUIRE_PINNED_MOD_KEY:-0}" = "1" ]; then
     java -cp "$W/host_classes:$CLIENT_JAR" \

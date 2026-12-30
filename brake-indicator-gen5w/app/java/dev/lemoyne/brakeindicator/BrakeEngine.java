@@ -100,6 +100,8 @@ public final class BrakeEngine {
     private final TelemetryRecorder recorder = new TelemetryRecorder();
     private final AutoExportCoordinator autoExport;
     private final HevRegenProbe hevProbe = new HevRegenProbe();
+    private final ObdUdsDiffProbe obdUdsProbe = new ObdUdsDiffProbe();
+    private final AtomicBoolean obdUdsProbeCancel = new AtomicBoolean(false);
     private final GitHubUploader gitHubUploader = new GitHubUploader();
     private final ModelManager modelManager;
     private final CloudUploadConfig.Store cloudStore;
@@ -307,6 +309,152 @@ public final class BrakeEngine {
 
     public HevRegenProbe getHevProbe() {
         return hevProbe;
+    }
+
+    public ObdUdsDiffProbe getObdUdsProbe() {
+        return obdUdsProbe;
+    }
+
+    public void cancelObdUdsProbe() {
+        obdUdsProbeCancel.set(true);
+    }
+
+    public ObdUdsDiffProbe.OperationResult runObdUdsDiscovery(
+            final ObdUdsDiffProbe.ProgressListener progress) {
+        if (obdUdsProbe.isBusy() || obdClient.isProbeRunning()) {
+            return new ObdUdsDiffProbe.OperationResult(
+                    false, false, obdUdsProbe.getDiscoveredDidCount(), obdUdsProbe.getSnapshotCount(), 0,
+                    "OBD UDS probe is already running.");
+        }
+        if (!obdClient.isConnectedForProbe()) {
+            return new ObdUdsDiffProbe.OperationResult(
+                    false, false, obdUdsProbe.getDiscoveredDidCount(), obdUdsProbe.getSnapshotCount(), 0,
+                    "OBD not connected (" + obdClient.getStatusSummary() + "). Connect VEEPEAK BLE first.");
+        }
+        obdUdsProbeCancel.set(false);
+        final String ctx = formatCurrentVehicleContextForProbe();
+        final ObdUdsDiffProbe.OperationResult[] box = new ObdUdsDiffProbe.OperationResult[1];
+        boolean ran = obdClient.runExclusiveProbe(new ObdBrakeClient.ProbeTask() {
+            @Override
+            public void run(ObdUdsDiffProbe.Transport transport) {
+                box[0] = obdUdsProbe.runDiscoveryAndBaseline(transport, ctx, progress, obdUdsProbeCancel);
+            }
+        }, 4000L);
+        if (!ran || box[0] == null) {
+            return new ObdUdsDiffProbe.OperationResult(
+                    false, false, obdUdsProbe.getDiscoveredDidCount(), obdUdsProbe.getSnapshotCount(), 0,
+                    "Could not acquire OBD link (" + obdClient.getStatusSummary() + ").");
+        }
+        recorder.recordExternalEvent(obdClient.monotonicMs(), "OBD UDS Probe: " + box[0].summary);
+        return box[0];
+    }
+
+    public ObdUdsDiffProbe.OperationResult captureObdUdsSnapshot(
+            final String label,
+            final ObdUdsDiffProbe.ProgressListener progress) {
+        if (obdUdsProbe.isBusy() || obdClient.isProbeRunning()) {
+            return new ObdUdsDiffProbe.OperationResult(
+                    false, false, obdUdsProbe.getDiscoveredDidCount(), obdUdsProbe.getSnapshotCount(), 0,
+                    "OBD UDS probe is busy.");
+        }
+        if (!obdUdsProbe.hasDiscovery()) {
+            return new ObdUdsDiffProbe.OperationResult(
+                    false, false, 0, 0, 0,
+                    "Tap '1. Sweep & Baseline' first while connected to OBD.");
+        }
+        if (!obdClient.isConnectedForProbe()) {
+            return new ObdUdsDiffProbe.OperationResult(
+                    false, false, obdUdsProbe.getDiscoveredDidCount(), obdUdsProbe.getSnapshotCount(), 0,
+                    "OBD not connected (" + obdClient.getStatusSummary() + ").");
+        }
+        obdUdsProbeCancel.set(false);
+        final String ctx = formatCurrentVehicleContextForProbe();
+        final ObdUdsDiffProbe.OperationResult[] box = new ObdUdsDiffProbe.OperationResult[1];
+        boolean ran = obdClient.runExclusiveProbe(new ObdBrakeClient.ProbeTask() {
+            @Override
+            public void run(ObdUdsDiffProbe.Transport transport) {
+                box[0] = obdUdsProbe.captureLabeledSnapshot(transport, label, ctx, progress, obdUdsProbeCancel);
+            }
+        }, 4000L);
+        if (!ran || box[0] == null) {
+            return new ObdUdsDiffProbe.OperationResult(
+                    false, false, obdUdsProbe.getDiscoveredDidCount(), obdUdsProbe.getSnapshotCount(), 0,
+                    "Could not acquire OBD link (" + obdClient.getStatusSummary() + ").");
+        }
+        recorder.recordExternalEvent(obdClient.monotonicMs(), "OBD UDS Snap: " + box[0].summary);
+        return box[0];
+    }
+
+    public AutoExportCoordinator.ActionOutcome uploadObdUdsProbeToCloud() {
+        if (!obdUdsProbe.hasDiscovery()) {
+            return new AutoExportCoordinator.ActionOutcome(
+                    false, false, false, false, null,
+                    "No OBD UDS probe data captured yet. Tap '1. Sweep & Baseline' first.");
+        }
+        String report = obdUdsProbe.buildFullReport(obdClient.getStatusSummary(), getHmgStatusSummary());
+        String headline = obdUdsProbe.buildUploadHeadline();
+        synchronized (exportLock) {
+            exportInFlight.set(true);
+            try {
+                return autoExport.executeProbeCloudUpload(
+                        report,
+                        headline,
+                        recorder,
+                        config,
+                        cloudStore,
+                        usbRootLocatorBridge(),
+                        AutoExportCoordinator.DEFAULT_USB_WRITER,
+                        networkCheckBridge(),
+                        cloudUploaderBridge(),
+                        obdClient.monotonicMs(),
+                        System.currentTimeMillis());
+            } finally {
+                exportInFlight.set(false);
+            }
+        }
+    }
+
+    public UsbExporter.ExportResult exportObdUdsProbeToUsb() {
+        if (!obdUdsProbe.hasDiscovery()) {
+            return new UsbExporter.ExportResult(
+                    false, null, null, null,
+                    "No OBD UDS probe data captured yet. Tap '1. Sweep & Baseline' first.");
+        }
+        String report = obdUdsProbe.buildFullReport(obdClient.getStatusSummary(), getHmgStatusSummary());
+        synchronized (exportLock) {
+            exportInFlight.set(true);
+            try {
+                List<String> roots = findUsbRoots();
+                UsbExporter.ExportResult res = UsbExporter.exportProbeReportToDirectories(
+                        report, null, roots, UsbExporter.SUBFOLDER);
+                if (res.ok && res.csvPath != null) {
+                    recorder.recordExternalEvent(
+                            obdClient.monotonicMs(),
+                            "Saved OBD UDS probe to USB: " + new File(res.csvPath).getName());
+                }
+                return res;
+            } finally {
+                exportInFlight.set(false);
+            }
+        }
+    }
+
+    private String formatCurrentVehicleContextForProbe() {
+        BrakeEvaluator.Snapshot snap = latestSnapshot;
+        if (snap == null) {
+            return "hmg=waiting";
+        }
+        String gear = Boolean.TRUE.equals(snap.gearPark) ? "P" : (Boolean.FALSE.equals(snap.gearPark) ? "D/R/N" : "?");
+        String spd = snap.speedKmh != null
+                ? String.format(java.util.Locale.US, "%.1f", snap.speedKmh) : "-";
+        String brk = snap.brakePressure != null
+                ? String.format(java.util.Locale.US, "%.1f", snap.brakePressure) : "-";
+        String ped = snap.accelPedal != null
+                ? String.format(java.util.Locale.US, "%.1f", snap.accelPedal) : "-";
+        String obdPart = (snap.obd != null && snap.obd.connected)
+                ? String.format(java.util.Locale.US, "22BC06=%02X", Integer.valueOf(snap.obd.rawCode & 0xFF))
+                : "22BC06=off";
+        return "gear=" + gear + " spd=" + spd + " brk=" + brk + " ped=" + ped + " " + obdPart;
     }
 
     public AutoExportCoordinator.StatusSnapshot getAutoExportStatus() {

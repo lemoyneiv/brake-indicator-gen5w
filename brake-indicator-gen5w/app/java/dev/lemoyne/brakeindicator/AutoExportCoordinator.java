@@ -739,6 +739,71 @@ public final class AutoExportCoordinator {
     }
 
     /**
+     * Packages an OBD UDS probe diff report into {@link PendingUploadQueue} (disk-spooled when
+     * offline / away from Home Wi-Fi) and immediately attempts GitHub upload to
+     * {@code probes/<date>/obd-uds-probe-<stamp>.tar.gz}. Does NOT touch or clear the drive CSV buffer.
+     */
+    public ActionOutcome executeProbeCloudUpload(
+            String reportText,
+            String headline,
+            TelemetryRecorder recorder,
+            IndicatorConfig cfg,
+            CloudUploadConfig.Store cloudStore,
+            UsbRootLocator rootLocator,
+            UsbWriter usbWriter,
+            NetworkCheck networkCheck,
+            CloudUploader cloudUploader,
+            long nowMonoMs,
+            long nowWallMs) {
+        if (reportText == null || reportText.trim().isEmpty()) {
+            return new ActionOutcome(false, false, false, false, null,
+                    "No OBD UDS probe data captured yet. Run Sweep & Baseline first.");
+        }
+        List<String> roots = rootLocator != null ? rootLocator.findMountedUsbRoots() : null;
+        if (roots != null && !roots.isEmpty() && cloudStore != null) {
+            CloudUploadConfig existing = cloudStore.load();
+            if (existing == null || !existing.hasCredentials()) {
+                CloudUploadConfig.UsbImportResult imp = CloudUploadConfig.tryImportFromUsbRoots(roots, cloudStore);
+                if (imp.imported && recorder != null) {
+                    recorder.recordExternalEvent(nowMonoMs, imp.message);
+                }
+            }
+        }
+        CloudUploadConfig cloudCfg = cloudStore != null ? cloudStore.load() : CloudUploadConfig.unconfigured();
+        if (cloudCfg == null) {
+            cloudCfg = CloudUploadConfig.unconfigured();
+        }
+        setCloudConfiguredState(cloudCfg.hasCredentials());
+        if (!cloudCfg.hasCredentials()) {
+            String msg = "Cloud upload not configured. Place BrakeIndicator/"
+                    + CloudUploadConfig.USB_CONFIG_FILE + " on USB (or tap Save USB).";
+            return new ActionOutcome(false, false, false, false, null, msg);
+        }
+        try {
+            PendingUploadQueue.QueuedDrive probeItem = PendingUploadQueue.packageProbeReport(
+                    reportText, headline, nowWallMs);
+            pendingQueue.enqueue(probeItem);
+            if (recorder != null) {
+                recorder.recordExternalEvent(nowMonoMs, "Packaged OBD UDS probe -> " + probeItem.archiveFileName);
+            }
+        } catch (Exception e) {
+            return new ActionOutcome(false, false, false, false, null,
+                    "Failed to compress probe report: " + e.getMessage());
+        }
+        return drainPendingQueue(
+                true,
+                recorder,
+                cfg,
+                cloudCfg,
+                roots,
+                usbWriter,
+                networkCheck,
+                cloudUploader,
+                nowMonoMs,
+                nowWallMs);
+    }
+
+    /**
      * Attempts to upload all compressed drives in {@link PendingUploadQueue} to GitHub, or unpacks
      * them to a mounted USB stick when offline (unless {@code forceCloudOnly} is true).
      */
@@ -924,6 +989,15 @@ public final class AutoExportCoordinator {
             UsbWriter writer) {
         try {
             Map<String, byte[]> entries = TarGzArchive.extractEntries(drive.tarGzBytes);
+            if (PendingUploadQueue.isProbeArchive(drive)) {
+                for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+                    if (e.getKey().endsWith(".txt")) {
+                        String text = new String(e.getValue(), "UTF-8");
+                        return UsbExporter.exportProbeReportToDirectories(
+                                text, e.getKey(), roots, UsbExporter.SUBFOLDER);
+                    }
+                }
+            }
             String csv = "";
             String summary = "";
             for (Map.Entry<String, byte[]> e : entries.entrySet()) {

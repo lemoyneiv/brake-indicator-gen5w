@@ -124,6 +124,7 @@ public final class TestMain {
         testV0104ColdBootParkDeferralAndBtSettleGuard();
         testV0107HomeWifiRoutingAndRilCarrierDns();
         testV0108HomeWifiDiskSpoolIgOffAndLteBackoff();
+        testV0109ObdUdsDiffProbeSafetySweepAndUpload();
 
         System.out.println(passed + " ok, " + failed + " failed");
         if (failed > 0) {
@@ -6556,6 +6557,375 @@ public final class TestMain {
                             && afterRule905.wlan0Dns.equals(Arrays.asList("192.168.1.254", "1.1.1.1", "8.8.8.8"))));
         } finally {
             TlsHttpClient.cellularStalledHint = false;
+            deleteRecursive(tmpDir);
+        }
+    }
+
+    private static void testV0109ObdUdsDiffProbeSafetySweepAndUpload() throws Exception {
+        // 1. Strict read-only UDS 0x22 probe guardrails vs normal 22BC06-only guardrail
+        eq("v0.10.9 Normal isSafeCommand stays locked to 22BC06 (rejects 22E004)",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeCommand("22E004")));
+        eq("v0.10.9 Probe allows ATSH7E2",
+                Boolean.TRUE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("ATSH7E2")));
+        eq("v0.10.9 Probe allows ATCRA7EA",
+                Boolean.TRUE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("ATCRA7EA")));
+        eq("v0.10.9 Probe allows ATST28",
+                Boolean.TRUE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("ATST28")));
+        eq("v0.10.9 Probe allows read-only 22E004",
+                Boolean.TRUE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("22E004")));
+        eq("v0.10.9 Probe allows read-only 22F010 (ADAS/IMU)",
+                Boolean.TRUE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("22F010")));
+        eq("v0.10.9 Probe blocks VIN 22F190",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("22F190")));
+        eq("v0.10.9 Probe blocks ECU serial 22F18C (entire F1xx ID range)",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("22F18C")));
+        eq("v0.10.9 Probe blocks Mode 09 VIN 0902",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("0902")));
+        eq("v0.10.9 Probe blocks UDS WriteDataByIdentifier 2E",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("2EE00401")));
+        eq("v0.10.9 Probe blocks UDS IOControl 2F",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("2FB00103")));
+        eq("v0.10.9 Probe blocks UDS RoutineControl 31",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("3101FF00")));
+        eq("v0.10.9 Probe blocks DiagnosticSessionControl 1003",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("1003")));
+        eq("v0.10.9 Probe blocks ECUReset 1101",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("1101")));
+        eq("v0.10.9 Probe blocks ClearDTC 14FFFFFF",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("14FFFFFF")));
+        eq("v0.10.9 Probe blocks SecurityAccess 2701",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("2701")));
+        eq("v0.10.9 Probe blocks non-diagnostic ATSH123",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("ATSH123")));
+        eq("v0.10.9 Probe blocks ATZ reset mid-probe",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("ATZ")));
+
+        // 2. UDS 22 decoder: echoed multi-frame positive, NRC 0x31, all-0xAA sleep, all-0x00 valid
+        Elm327BrakeProtocol.Uds22Result posEcho = Elm327BrakeProtocol.decodeUds22Response(
+                "22E004\r\n7EA100C62E004112233\r\n7EA21445566778899AA", 0x7EA, 0xE004);
+        eq("v0.10.9 Multi-frame UDS 22E004 with echoed request decodes POSITIVE (12 bytes)",
+                Boolean.TRUE,
+                Boolean.valueOf(posEcho.kind == Elm327BrakeProtocol.Uds22Result.Kind.POSITIVE
+                        && posEcho.payload != null
+                        && posEcho.payload.length == 12
+                        && (posEcho.payload[3] & 0xFF) == 0x11
+                        && (posEcho.payload[11] & 0xFF) == 0x99));
+
+        Elm327BrakeProtocol.Uds22Result nrcRes = Elm327BrakeProtocol.decodeUds22Response(
+                "7EA037F2231AAAAAAAA", 0x7EA, 0xE010);
+        eq("v0.10.9 UDS negative response 7F 22 31 decoded as NEGATIVE_NRC (0x31)",
+                Boolean.TRUE,
+                Boolean.valueOf(nrcRes.kind == Elm327BrakeProtocol.Uds22Result.Kind.NEGATIVE_NRC
+                        && nrcRes.nrc == 0x31));
+
+        Elm327BrakeProtocol.Uds22Result aaRes = Elm327BrakeProtocol.decodeUds22Response(
+                "7780762BC06AAAAAAAA", 0x778, 0xBC06);
+        eq("v0.10.9 All-0xAA asleep IGMP payload rejected as ALL_AA_PADDING",
+                Elm327BrakeProtocol.Uds22Result.Kind.ALL_AA_PADDING, aaRes.kind);
+
+        Elm327BrakeProtocol.Uds22Result zeroClu = Elm327BrakeProtocol.decodeUds22Response(
+                "7CE0762B00100000000", 0x7CE, 0xB001);
+        eq("v0.10.9 Valid all-0x00 CLU 22B001 payload kept as POSITIVE (not falsely discarded)",
+                Boolean.TRUE,
+                Boolean.valueOf(zeroClu.kind == Elm327BrakeProtocol.Uds22Result.Kind.POSITIVE
+                        && zeroClu.payload != null && zeroClu.payload.length == 7));
+
+        // 3. Simulated E-GMP discovery sweep, 3-strike fast skip, noise filtering, and labeled diffs
+        List<ObdUdsDiffProbe.EcuTarget> simTargets = Arrays.asList(
+                new ObdUdsDiffProbe.EcuTarget("VCU", "VCU sim", 0x7E2, 0x7EA, 1,
+                        new int[] { 0xE003, 0xE004, 0xE005, 0xE006 }),
+                new ObdUdsDiffProbe.EcuTarget("CLU", "CLU sim", 0x7C6, 0x7CE, 2,
+                        new int[] { 0xB001, 0xB002 }),
+                new ObdUdsDiffProbe.EcuTarget("IEB", "IEB sim", 0x7D1, 0x7D9, 3,
+                        new int[] { 0x0104, 0x0105 }),
+                new ObdUdsDiffProbe.EcuTarget("RDR", "Silent RDR sim", 0x7D0, 0x7D8, 6,
+                        new int[] { 0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0x0106 }));
+
+        final int[] simRegenByte = { 0x00 };
+        final int[] simAutoHoldByte = { 0x00 };
+        final int[] simNoisy12vByte = { 0x90 };
+        final int[] rdrQueryCount = { 0 };
+        final String[] activeHdr = { "770" };
+
+        ObdUdsDiffProbe.Transport mockEgmp = new ObdUdsDiffProbe.Transport() {
+            @Override
+            public String sendProbeCommand(String cmd, long timeoutMs) {
+                if (cmd.startsWith("ATSH")) {
+                    activeHdr[0] = cmd.substring(4);
+                    return "OK";
+                }
+                if (cmd.startsWith("AT")) {
+                    return "OK";
+                }
+                if ("7D0".equals(activeHdr[0])) {
+                    rdrQueryCount[0]++;
+                    return "NO DATA";
+                }
+                if ("7E2".equals(activeHdr[0])) {
+                    if ("22E004".equals(cmd)) {
+                        // 12-byte UDS payload: 62 E0 04 [b3=FC] [b4=00] [b5=NOISY] [b6=00] [b7=00] [b8=REGEN] [b9=00] [b10=00] [b11=01]
+                        simNoisy12vByte[0] = (simNoisy12vByte[0] + 1) & 0xFF;
+                        String f1 = String.format(java.util.Locale.US, "7EA100C62E004FC00%02X",
+                                Integer.valueOf(simNoisy12vByte[0]));
+                        String f2 = String.format(java.util.Locale.US, "7EA210000%02X000001AA",
+                                Integer.valueOf(simRegenByte[0]));
+                        return f1 + "\r\n" + f2;
+                    }
+                    return "7EA037F2231AAAAAAAA";
+                }
+                if ("7C6".equals(activeHdr[0])) {
+                    if ("22B001".equals(cmd)) {
+                        return String.format(java.util.Locale.US, "7CE0762B0010000%02X00",
+                                Integer.valueOf(simRegenByte[0] == 0x81 ? 0x10 : 0x00));
+                    }
+                    return "7CE037F2231AAAAAAAA";
+                }
+                if ("7D1".equals(activeHdr[0])) {
+                    if ("220104".equals(cmd)) {
+                        return String.format(java.util.Locale.US, "7D90762010400%02X0000",
+                                Integer.valueOf(simAutoHoldByte[0]));
+                    }
+                    return "7D9037F2231AAAAAAAA";
+                }
+                return "NO DATA";
+            }
+        };
+
+        ObdUdsDiffProbe probe = new ObdUdsDiffProbe(simTargets, 0L);
+        java.util.concurrent.atomic.AtomicBoolean cancel = new java.util.concurrent.atomic.AtomicBoolean(false);
+        ObdUdsDiffProbe.OperationResult disc = probe.runDiscoveryAndBaseline(
+                mockEgmp, "gear=D/R/N spd=0.0 brk=18.0 ped=0.0 22BC06=2D", null, cancel);
+        eq("v0.10.9 Discovery succeeds and finds 3 positive DIDs (7E2/22E004, 7C6/22B001, 7D1/220104)",
+                Boolean.TRUE, Boolean.valueOf(disc.ok && disc.discoveredDidCount == 3 && disc.snapshotCount == 2));
+        eq("v0.10.9 Silent gateway-blocked 7D0 fast-skips after exactly 3 NO DATA strikes",
+                Integer.valueOf(3), Integer.valueOf(rdrQueryCount[0]));
+        eq("v0.10.9 Baseline stability pass auto-flags noisy 7E2/22E004 uds[5] byte",
+                Boolean.TRUE,
+                Boolean.valueOf(probe.getNoisyByteCoordsCopy().contains("7E2/22E004#5")
+                        && !probe.getNoisyByteCoordsCopy().contains("7E2/22E004#8")));
+
+        // Capture L0 -> L1 -> L2 -> L3 -> i-Pedal -> Auto -> Hold ON
+        simRegenByte[0] = 0x00;
+        probe.captureLabeledSnapshot(mockEgmp, "L0", "gear=D", null, cancel);
+        simRegenByte[0] = 0x01;
+        probe.captureLabeledSnapshot(mockEgmp, "L1", "gear=D", null, cancel);
+        simRegenByte[0] = 0x02;
+        probe.captureLabeledSnapshot(mockEgmp, "L2", "gear=D", null, cancel);
+        simRegenByte[0] = 0x03;
+        probe.captureLabeledSnapshot(mockEgmp, "L3", "gear=D", null, cancel);
+        simRegenByte[0] = 0x04;
+        probe.captureLabeledSnapshot(mockEgmp, "i-Pedal", "gear=D", null, cancel);
+        simRegenByte[0] = 0x81;
+        probe.captureLabeledSnapshot(mockEgmp, "Auto", "gear=D", null, cancel);
+        simAutoHoldByte[0] = 0x40;
+        ObdUdsDiffProbe.OperationResult holdSnap = probe.captureLabeledSnapshot(
+                mockEgmp, "Hold ON", "gear=D", null, cancel);
+        eq("v0.10.9 Labeled snapshot sequence records 9 total snapshots and 3 clean diff bytes",
+                Boolean.TRUE,
+                Boolean.valueOf(holdSnap.ok && holdSnap.snapshotCount == 9 && holdSnap.cleanDiffByteCount == 3));
+
+        List<ObdUdsDiffProbe.ByteDiffEntry> cleanDiffs = probe.computeRankedByteDiffs(false);
+        eq("v0.10.9 Top clean candidate is VCU 7E2/22E004 uds[8] tracking all 6 regen states",
+                Boolean.TRUE,
+                Boolean.valueOf(!cleanDiffs.isEmpty()
+                        && "7E2/22E004".equals(cleanDiffs.get(0).didKey)
+                        && cleanDiffs.get(0).byteIndex == 8
+                        && cleanDiffs.get(0).uniqueValueCount == 6));
+        boolean cleanContainsNoisy = false;
+        boolean foundHoldDiff = false;
+        for (int i = 0; i < cleanDiffs.size(); i++) {
+            ObdUdsDiffProbe.ByteDiffEntry e = cleanDiffs.get(i);
+            if ("7E2/22E004".equals(e.didKey) && e.byteIndex == 5) cleanContainsNoisy = true;
+            if ("7D1/220104".equals(e.didKey) && e.byteIndex == 4 && e.xorMask == 0x40) foundHoldDiff = true;
+        }
+        eq("v0.10.9 Noisy 12V jitter byte excluded from CLEAN diffs",
+                Boolean.FALSE, Boolean.valueOf(cleanContainsNoisy));
+        eq("v0.10.9 IEB 7D1/220104 Auto-Hold bit flip (xor=0x40) captured in CLEAN diffs",
+                Boolean.TRUE, Boolean.valueOf(foundHoldDiff));
+
+        String fullReport = probe.buildFullReport("BLE OK", "OK (20Hz)");
+        eq("v0.10.9 Full report contains ECU NRC histogram, CLEAN diff matrix, NOISY matrix, and raw hex",
+                Boolean.TRUE,
+                Boolean.valueOf(fullReport.contains("0x31:")
+                        && fullReport.contains("CLEAN Byte Diff Matrix")
+                        && fullReport.contains("BASELINE-NOISY Byte Diff Matrix")
+                        && fullReport.contains("7E2/22E004 uds[8]")
+                        && fullReport.contains("7E2/22E004 uds[5]")
+                        && fullReport.contains("[SNAPSHOT #9 Hold ON]")));
+
+        // 4. ObdBrakeClient exclusive probe execution over loopback TCP + mandatory 770/778 restoration
+        final List<String> bridgeWireLog = Collections.synchronizedList(new ArrayList<String>());
+        final ServerSocket ss = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+        final int bridgePort = ss.getLocalPort();
+        Thread mockBridgeServer = new Thread("MockProbeBridgeServer") {
+            @Override
+            public void run() {
+                Socket client = null;
+                try {
+                    ss.setSoTimeout(3000);
+                    client = ss.accept();
+                    client.setSoTimeout(2500);
+                    InputStream in = client.getInputStream();
+                    OutputStream out = client.getOutputStream();
+                    StringBuilder line = new StringBuilder();
+                    String curHdr = "770";
+                    int ch;
+                    while ((ch = in.read()) != -1) {
+                        if (ch == '\r' || ch == '\n') {
+                            String cmd = line.toString().trim().toUpperCase(java.util.Locale.US);
+                            line.setLength(0);
+                            if (cmd.isEmpty()) continue;
+                            bridgeWireLog.add(cmd);
+                            if ("ATI".equals(cmd)) {
+                                out.write("ELM327 v1.5\r\n>".getBytes("US-ASCII"));
+                            } else if (cmd.startsWith("ATSH")) {
+                                curHdr = cmd.substring(4);
+                                out.write("OK\r\n>".getBytes("US-ASCII"));
+                            } else if (cmd.startsWith("AT")) {
+                                out.write("OK\r\n>".getBytes("US-ASCII"));
+                            } else if ("22E004".equals(cmd) && "7E2".equals(curHdr)) {
+                                out.write("7EA0762E00411223344\r\n>".getBytes("US-ASCII"));
+                            } else if ("22BC06".equals(cmd) && "770".equals(curHdr)) {
+                                out.write("778100B62BC06B40000\r\n778216D2C000080AAAA\r\n>".getBytes("US-ASCII"));
+                            } else {
+                                out.write("NO DATA\r\n>".getBytes("US-ASCII"));
+                            }
+                            out.flush();
+                        } else {
+                            line.append((char) ch);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    try { if (client != null) client.close(); } catch (Throwable ignored) {}
+                    try { ss.close(); } catch (Throwable ignored) {}
+                }
+            }
+        };
+        mockBridgeServer.setDaemon(true);
+        mockBridgeServer.start();
+
+        ObdBrakeClient.PairingStore emptyStore = new ObdBrakeClient.PairingStore() {
+            @Override public String getMac() { return ""; }
+            @Override public String getName() { return ""; }
+            @Override public int getAddrType() { return -1; }
+            @Override public void save(String mac, String name, int addrType) {}
+            @Override public void clear() {}
+        };
+        ObdBrakeClient probeClient = ObdBrakeClient.createForTest(emptyStore, null, null, null, bridgePort);
+        final String[] probeVcuRaw = { null };
+        final String[] probeVinBlocked = { "not-run" };
+        probeClient.queuePendingProbeForTest(new ObdBrakeClient.ProbeTask() {
+            @Override
+            public void run(ObdUdsDiffProbe.Transport transport) {
+                transport.sendProbeCommand("ATSH7E2", 500L);
+                transport.sendProbeCommand("ATCRA7EA", 500L);
+                probeVcuRaw[0] = transport.sendProbeCommand("22E004", 800L);
+                probeVinBlocked[0] = transport.sendProbeCommand("22F190", 500L);
+            }
+        });
+        boolean bridgeOk = probeClient.tryRunLoopbackBridgeSession(bridgePort);
+        mockBridgeServer.join(1500L);
+        eq("v0.10.9 Bridge exclusive probe executes 7E2/22E004 and resumes 770/22BC06 cleanly",
+                Boolean.TRUE,
+                Boolean.valueOf(bridgeOk
+                        && probeVcuRaw[0] != null && probeVcuRaw[0].contains("62E00411223344")
+                        && probeClient.currentSample().connected
+                        && probeClient.currentSample().rawCode == 0x2C));
+        eq("v0.10.9 Probe transport blocks 22F190 VIN before wire transmission",
+                Boolean.TRUE,
+                Boolean.valueOf(probeVinBlocked[0] == null && !bridgeWireLog.contains("22F190")));
+        int idx22E004 = bridgeWireLog.indexOf("22E004");
+        int idxRestore770 = bridgeWireLog.lastIndexOf("ATSH770");
+        int idxRestore778 = bridgeWireLog.lastIndexOf("ATCRA778");
+        int idxPost22BC06 = bridgeWireLog.lastIndexOf("22BC06");
+        eq("v0.10.9 ObdBrakeClient restores ATSH770 + ATCRA778 after probe before resuming 22BC06",
+                Boolean.TRUE,
+                Boolean.valueOf(idx22E004 >= 0
+                        && idxRestore770 > idx22E004
+                        && idxRestore778 > idxRestore770
+                        && idxPost22BC06 > idxRestore778));
+
+        // 5. Probe cloud upload routing (probes/<date>/), disk spool persistence, and USB export
+        File tmpDir = Files.createTempDirectory("brake-probe-test").toFile();
+        try {
+            File spoolDir = new File(tmpDir, "spool");
+            File usbDir = new File(tmpDir, "usb0");
+            usbDir.mkdirs();
+
+            PendingUploadQueue probeQ = new PendingUploadQueue(spoolDir);
+            AutoExportCoordinator coord = new AutoExportCoordinator(probeQ, new CloudUploadConfig.DailyByteBudget());
+            TelemetryRecorder rec = new TelemetryRecorder();
+            IndicatorConfig cfg = IndicatorConfig.defaults();
+            final CloudUploadConfig cloudCfg = new CloudUploadConfig(
+                    true, "lemoyneiv/brake-indicator-logs", "main", "ghp_probe_token",
+                    true, false, 15360, "api.github.com", 443);
+            CloudUploadConfig.Store store = new CloudUploadConfig.Store() {
+                @Override public CloudUploadConfig load() { return cloudCfg; }
+                @Override public void save(CloudUploadConfig c) {}
+                @Override public void clear() {}
+            };
+            final boolean[] online = { false };
+            AutoExportCoordinator.NetworkCheck netCheck = new AutoExportCoordinator.NetworkCheck() {
+                @Override
+                public AutoExportCoordinator.TransportInfo activeTransport() {
+                    return online[0]
+                            ? new AutoExportCoordinator.TransportInfo(AutoExportCoordinator.TransportKind.WIFI, "Home Wi-Fi")
+                            : new AutoExportCoordinator.TransportInfo(AutoExportCoordinator.TransportKind.NONE, "Offline");
+                }
+            };
+            final List<String> uploadedRemotePaths = new ArrayList<String>();
+            AutoExportCoordinator.CloudUploader mockUploader = new AutoExportCoordinator.CloudUploader() {
+                @Override
+                public GitHubUploader.UploadResult upload(CloudUploadConfig c, PendingUploadQueue.QueuedDrive d) {
+                    String folder = PendingUploadQueue.isProbeArchive(d) ? "probes" : "drives";
+                    String remote = folder + "/" + d.dateFolder + "/" + d.archiveFileName;
+                    uploadedRemotePaths.add(remote);
+                    return new GitHubUploader.UploadResult(true, false, 201, remote, "p0109ab", d.tarGzBytes.length, "Uploaded " + d.archiveFileName);
+                }
+            };
+            AutoExportCoordinator.UsbRootLocator noUsb = new AutoExportCoordinator.UsbRootLocator() {
+                @Override public List<String> findMountedUsbRoots() { return Collections.<String>emptyList(); }
+            };
+
+            // Offline upload -> spools atomically to disk without clearing TelemetryRecorder
+            AutoExportCoordinator.ActionOutcome offlineRes = coord.executeProbeCloudUpload(
+                    fullReport, probe.buildUploadHeadline(), rec, cfg, store,
+                    noUsb, AutoExportCoordinator.DEFAULT_USB_WRITER, netCheck, mockUploader,
+                    1000L, 1767110400000L);
+            eq("v0.10.9 Offline probe cloud upload spools archive on disk",
+                    Boolean.TRUE, Boolean.valueOf(offlineRes.queuedInRam && probeQ.size() == 1));
+
+            // Reload spool after simulated head-unit power off and drain on Home Wi-Fi
+            PendingUploadQueue reloadedQ = new PendingUploadQueue(spoolDir);
+            eq("v0.10.9 Spooled probe archive reloads cleanly from disk after restart",
+                    Boolean.TRUE,
+                    Boolean.valueOf(reloadedQ.size() == 1 && PendingUploadQueue.isProbeArchive(reloadedQ.peekOldest())));
+            AutoExportCoordinator coord2 = new AutoExportCoordinator(reloadedQ, new CloudUploadConfig.DailyByteBudget());
+            online[0] = true;
+            AutoExportCoordinator.ActionOutcome wifiRes = coord2.drainPendingQueue(
+                    true, rec, cfg, cloudCfg, Collections.<String>emptyList(),
+                    AutoExportCoordinator.DEFAULT_USB_WRITER, netCheck, mockUploader,
+                    5000L, 1767110405000L);
+            eq("v0.10.9 Home Wi-Fi drains probe archive to probes/<date>/obd-uds-probe-*.tar.gz",
+                    Boolean.TRUE,
+                    Boolean.valueOf(wifiRes.ok && wifiRes.uploadedToCloud
+                            && reloadedQ.isEmpty()
+                            && uploadedRemotePaths.size() == 1
+                            && uploadedRemotePaths.get(0).startsWith("probes/")
+                            && uploadedRemotePaths.get(0).contains("obd-uds-probe-")));
+
+            // Standalone USB text export
+            UsbExporter.ExportResult usbRes = UsbExporter.exportProbeReportToDirectories(
+                    fullReport, null, Collections.singletonList(usbDir.getAbsolutePath()), UsbExporter.SUBFOLDER);
+            eq("v0.10.9 Standalone USB export writes readable BrakeIndicator/obd-uds-probe-*.txt",
+                    Boolean.TRUE,
+                    Boolean.valueOf(usbRes.ok
+                            && usbRes.csvPath != null
+                            && usbRes.csvPath.endsWith(".txt")
+                            && new File(usbRes.csvPath).isFile()
+                            && new File(usbRes.csvPath).length() > 500));
+        } finally {
             deleteRecursive(tmpDir);
         }
     }

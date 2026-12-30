@@ -34,6 +34,7 @@ javac --release 8 -Xlint:-options -cp "$CLIENT_JAR" -d "$W" \
     "$SRC/PendingUploadQueue.java" \
     "$SRC/GitHubUploader.java" \
     "$SRC/AutoExportCoordinator.java" \
+    "$SRC/ObdUdsDiffProbe.java" \
     "$SRC/ObdBrakeClient.java" \
     "$HERE/TestMain.java"
 

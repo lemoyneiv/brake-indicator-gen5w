@@ -21,6 +21,7 @@ has "apk contains BrakeEngine" "Ldev/lemoyne/brakeindicator/BrakeEngine;" "$DEX_
 has "apk contains HmgVehiclePoller" "Ldev/lemoyne/brakeindicator/HmgVehiclePoller;" "$DEX_STRINGS"
 has "apk contains HevRegenProbe" "Ldev/lemoyne/brakeindicator/HevRegenProbe;" "$DEX_STRINGS"
 has "apk contains ObdBrakeClient" "Ldev/lemoyne/brakeindicator/ObdBrakeClient;" "$DEX_STRINGS"
+has "apk contains ObdUdsDiffProbe" "Ldev/lemoyne/brakeindicator/ObdUdsDiffProbe;" "$DEX_STRINGS"
 has "apk contains Elm327BrakeProtocol" "Ldev/lemoyne/brakeindicator/Elm327BrakeProtocol;" "$DEX_STRINGS"
 has "apk contains TelemetryRecorder" "Ldev/lemoyne/brakeindicator/TelemetryRecorder;" "$DEX_STRINGS"
 has "apk contains UsbExporter" "Ldev/lemoyne/brakeindicator/UsbExporter;" "$DEX_STRINGS"

@@ -36,6 +36,17 @@ public final class TarGzArchive {
         return buildTarGz(files, mtimeEpochMillis);
     }
 
+    public static byte[] buildProbeArchive(
+            String stamp,
+            String probeReportText,
+            long mtimeEpochMillis) throws IOException {
+        Map<String, byte[]> files = new LinkedHashMap<String, byte[]>();
+        String safeStamp = (stamp == null || stamp.isEmpty()) ? "00000000-000000" : stamp;
+        files.put("obd-uds-probe-" + safeStamp + ".txt",
+                (probeReportText == null ? "" : probeReportText).getBytes("UTF-8"));
+        return buildTarGz(files, mtimeEpochMillis);
+    }
+
     public static byte[] buildTarGz(Map<String, byte[]> entries, long mtimeEpochMillis)
             throws IOException {
         long mtimeSec = mtimeEpochMillis > 0L ? (mtimeEpochMillis / 1000L) : (System.currentTimeMillis() / 1000L);

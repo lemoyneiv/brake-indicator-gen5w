@@ -66,12 +66,13 @@ public final class GitHubUploader {
             return new UploadResult(false, false, 0, null, null, 0L, "Empty drive archive.");
         }
 
-        String baseRemotePath = "drives/" + drive.dateFolder + "/" + drive.archiveFileName;
+        String remoteFolder = PendingUploadQueue.isProbeArchive(drive) ? "probes" : "drives";
+        String baseRemotePath = remoteFolder + "/" + drive.dateFolder + "/" + drive.archiveFileName;
         UploadResult first = putContent(cfg, baseRemotePath, drive.commitMessage, drive.tarGzBytes);
         if (!first.ok && first.httpStatus == 422) {
             // Same-second filename already exists in repo without blob sha -> retry with unique suffix
             String uniqueName = appendCollisionSuffix(drive.archiveFileName, 1);
-            String retryPath = "drives/" + drive.dateFolder + "/" + uniqueName;
+            String retryPath = remoteFolder + "/" + drive.dateFolder + "/" + uniqueName;
             return putContent(cfg, retryPath, drive.commitMessage, drive.tarGzBytes);
         }
         return first;

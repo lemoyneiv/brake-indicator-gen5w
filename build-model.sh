@@ -98,6 +98,7 @@ javac --release 8 -Xlint:-options -cp "$CLIENT_JAR" -d "$W/host_classes" \
     "$SRC/PendingUploadQueue.java" \
     "$SRC/GitHubUploader.java" \
     "$SRC/AutoExportCoordinator.java" \
+    "$SRC/ObdUdsDiffProbe.java" \
     "$SRC/ObdBrakeClient.java"
 
 echo "== 2. Prepare & compile isolated OTA model plugin ($ENTRY_CLASS, v$MVER, seq=$MSEQ) =="

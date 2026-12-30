@@ -160,6 +160,44 @@ public final class PendingUploadQueue {
                 ts);
     }
 
+    public static final String PROBE_ARCHIVE_PREFIX = "obd-uds-probe-";
+
+    public static boolean isProbeArchive(QueuedDrive drive) {
+        return drive != null
+                && drive.archiveFileName != null
+                && drive.archiveFileName.startsWith(PROBE_ARCHIVE_PREFIX);
+    }
+
+    public static QueuedDrive packageProbeReport(
+            String probeReportText,
+            String headline,
+            long wallTimeMs) throws IOException {
+        long ts = wallTimeMs > 0L ? wallTimeMs : System.currentTimeMillis();
+        Date d = new Date(ts);
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(d);
+        String dateFolder = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(d);
+        byte[] gz = TarGzArchive.buildProbeArchive(stamp, probeReportText, ts);
+        String archiveName = PROBE_ARCHIVE_PREFIX + stamp + ".tar.gz";
+        int kb = Math.max(1, (gz.length + 512) / 1024);
+        String cleanHeadline = (headline == null || headline.trim().isEmpty())
+                ? "E-GMP UDS 0x22 diff report"
+                : headline.trim();
+        String commitMsg = String.format(
+                Locale.US,
+                "probe(obd-uds): %s (%d KB gz)",
+                cleanHeadline,
+                Integer.valueOf(kb));
+        return new QueuedDrive(
+                stamp,
+                dateFolder,
+                archiveName,
+                gz,
+                AutoExportCoordinator.Trigger.MANUAL,
+                0,
+                commitMsg,
+                ts);
+    }
+
     public synchronized boolean enqueue(QueuedDrive item) {
         if (item == null || item.tarGzBytes.length > maxTotalBytes) {
             return false;

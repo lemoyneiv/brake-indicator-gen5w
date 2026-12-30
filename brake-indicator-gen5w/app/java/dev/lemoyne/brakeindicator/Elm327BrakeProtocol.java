@@ -375,6 +375,160 @@ public final class Elm327BrakeProtocol {
         return CMD_IGMP_BRAKE_LAMP.equals(norm);
     }
 
+    /**
+     * Returns true when a 16-bit UDS Service {@code 0x22} ReadDataByIdentifier DID is safe to read
+     * during on-car regen/Auto-Hold/SCC discovery. Strictly excludes the ISO 14229 ECU identification
+     * range ({@code 0xF100..0xF1FF}, including VIN {@code 0xF190} and ECU serial {@code 0xF18C}).
+     */
+    public static boolean isSafeProbeDid(int did) {
+        if (did < 0 || did > 0xFFFF) {
+            return false;
+        }
+        // Block ISO 14229 identification / VIN / serial range (F100..F1FF)
+        if ((did & 0xFF00) == 0xF100) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Strict read-only guardrail for the on-car OBD UDS diff probe.
+     * Allows ONLY:
+     *  - Explicit ELM327 diagnostic header/filter/timing commands ({@code ATSH7xx}, {@code ATCRA7xx},
+     *    {@code ATSTxx}, {@code ATCAF1}, {@code ATCFC1}, {@code ATH1}, {@code ATS0}, {@code ATL0},
+     *    {@code ATE0}, {@code ATAT1}, {@code ATI})
+     *  - 6-hex-char UDS {@code 0x22} ReadDataByIdentifier queries ({@code 22XXXX}) passing
+     *    {@link #isSafeProbeDid(int)}
+     *
+     * Blocks all writes ({@code 2E}), IOControl ({@code 2F}), routines ({@code 31}), resets ({@code 11}),
+     * clear DTC ({@code 14}), session control ({@code 10}), security access ({@code 27}), and VIN/ID reads.
+     */
+    public static boolean isSafeProbeCommand(String cmd) {
+        if (cmd == null) return false;
+        String norm = stripSpacesUpper(cmd);
+        if (norm.isEmpty()) return false;
+        if (norm.startsWith("AT")) {
+            if ("ATI".equals(norm)
+                    || "ATE0".equals(norm)
+                    || "ATL0".equals(norm)
+                    || "ATS0".equals(norm)
+                    || "ATH1".equals(norm)
+                    || "ATCAF1".equals(norm)
+                    || "ATCFC1".equals(norm)
+                    || "ATAT1".equals(norm)) {
+                return true;
+            }
+            if (norm.startsWith("ATSH") && norm.length() == 7 && isAllHex(norm.substring(4))) {
+                int id = Integer.parseInt(norm.substring(4), 16);
+                return id >= 0x700 && id <= 0x7EF;
+            }
+            if (norm.startsWith("ATCRA") && norm.length() == 8 && isAllHex(norm.substring(5))) {
+                int id = Integer.parseInt(norm.substring(5), 16);
+                return id >= 0x700 && id <= 0x7FF;
+            }
+            if (norm.startsWith("ATST") && norm.length() == 6 && isAllHex(norm.substring(4))) {
+                int st = Integer.parseInt(norm.substring(4), 16);
+                return st >= 0x05 && st <= 0xFF;
+            }
+            return false;
+        }
+        if (norm.length() == 6 && norm.startsWith("22") && isAllHex(norm)) {
+            int did = Integer.parseInt(norm.substring(2), 16);
+            return isSafeProbeDid(did);
+        }
+        return false;
+    }
+
+    /**
+     * Decoded result of a single read-only UDS {@code 0x22} query.
+     */
+    public static final class Uds22Result {
+        public enum Kind {
+            POSITIVE,
+            NEGATIVE_NRC,
+            ALL_AA_PADDING,
+            NO_DATA
+        }
+
+        public final Kind kind;
+        public final int canId;
+        public final int nrc;
+        public final byte[] payload; // full UDS payload starting at 0x62, didHi, didLo, data...
+
+        public Uds22Result(Kind kind, int canId, int nrc, byte[] payload) {
+            this.kind = kind;
+            this.canId = canId;
+            this.nrc = nrc;
+            this.payload = payload;
+        }
+    }
+
+    /**
+     * Decodes a raw ELM327 response to a UDS {@code 22XXXX} query for a specific expected RX CAN ID
+     * and 16-bit DID, distinguishing positive {@code 62 XX YY ...} payloads, UDS negative responses
+     * ({@code 7F 22 <NRC>} — proving the ECU is awake on the bus), asleep all-{@code 0xAA} padding,
+     * and {@code NO DATA} / timeout.
+     */
+    public static Uds22Result decodeUds22Response(String rawResponse, int expectedRxCanId, int expectedDid) {
+        if (rawResponse == null || isErrorOrNoData(rawResponse)) {
+            return new Uds22Result(Uds22Result.Kind.NO_DATA, -1, -1, null);
+        }
+        List<IsoTpMessage> msgs = parseIsoTpMessages(rawResponse, true);
+        if (msgs.isEmpty()) {
+            msgs = parseIsoTpMessages(rawResponse, false);
+        }
+        int didHi = (expectedDid >>> 8) & 0xFF;
+        int didLo = expectedDid & 0xFF;
+        int firstNrc = -1;
+        int firstNrcCanId = -1;
+        boolean sawAllAa = false;
+
+        for (int i = 0; i < msgs.size(); i++) {
+            IsoTpMessage m = msgs.get(i);
+            if (m == null || m.payload == null || m.payload.length < 3) {
+                continue;
+            }
+            if (expectedRxCanId > 0 && m.canId != -1 && m.canId != expectedRxCanId) {
+                continue;
+            }
+            byte[] u = m.payload;
+            int sid = u[0] & 0xFF;
+            if (sid == 0x62 && (u[1] & 0xFF) == didHi && (u[2] & 0xFF) == didLo) {
+                if (u.length <= 3) {
+                    continue;
+                }
+                int dataLen = u.length - 3;
+                if (dataLen >= 4) {
+                    boolean allAa = true;
+                    for (int k = 3; k < u.length; k++) {
+                        if ((u[k] & 0xFF) != 0xAA) {
+                            allAa = false;
+                            break;
+                        }
+                    }
+                    if (allAa) {
+                        sawAllAa = true;
+                        continue;
+                    }
+                }
+                byte[] copy = new byte[u.length];
+                System.arraycopy(u, 0, copy, 0, u.length);
+                return new Uds22Result(Uds22Result.Kind.POSITIVE, m.canId, -1, copy);
+            }
+            if (sid == 0x7F && (u[1] & 0xFF) == 0x22 && firstNrc < 0) {
+                firstNrc = u[2] & 0xFF;
+                firstNrcCanId = m.canId;
+            }
+        }
+        if (firstNrc >= 0) {
+            return new Uds22Result(Uds22Result.Kind.NEGATIVE_NRC, firstNrcCanId, firstNrc, null);
+        }
+        if (sawAllAa) {
+            return new Uds22Result(Uds22Result.Kind.ALL_AA_PADDING, expectedRxCanId, -1, null);
+        }
+        return new Uds22Result(Uds22Result.Kind.NO_DATA, -1, -1, null);
+    }
+
     public static List<byte[]> encodeCommandChunks(String command, int maxChunkBytes) {
         List<byte[]> chunks = new ArrayList<byte[]>();
         if (command == null) return chunks;
@@ -499,9 +653,14 @@ public final class Elm327BrakeProtocol {
             String line = rawLines[idx].trim();
             if (line.isEmpty()) continue;
             String upper = line.toUpperCase(Locale.US);
+            String compact = stripSpacesUpper(upper);
             if (upper.startsWith("SEARCHING")
                     || upper.startsWith("AT")
                     || upper.startsWith("22BC06")
+                    || (compact.length() == 6
+                            && compact.startsWith("22")
+                            && isAllHex(compact)
+                            && !builders.containsKey(Integer.valueOf(-1)))
                     || upper.equals("OK")
                     || upper.contains("NO DATA")
                     || upper.contains("STOPPED")
@@ -509,8 +668,6 @@ public final class Elm327BrakeProtocol {
                     || upper.equals("?")) {
                 continue;
             }
-
-            String compact = stripSpacesUpper(upper);
             if (!headersExpected && compact.length() == 3 && isAllHex(compact) && line.indexOf(':') < 0) {
                 int expected = Integer.parseInt(compact, 16);
                 if (expected > 0 && expected <= 4095) {

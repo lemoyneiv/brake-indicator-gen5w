@@ -226,6 +226,66 @@ public final class UsbExporter {
         return new ExportResult(false, null, null, null, "USB write failed (" + lastErr + ").");
     }
 
+    /**
+     * Atomically writes a standalone OBD UDS probe report text file under
+     * {@code <usb>/BrakeIndicator/obd-uds-probe-<stamp>.txt}.
+     */
+    public static ExportResult exportProbeReportToDirectories(
+            String reportContent,
+            String optionalFileName,
+            List<String> candidateMountRoots,
+            String subfolderName) {
+        byte[] reportBytes;
+        try {
+            reportBytes = (reportContent == null ? "" : reportContent).getBytes("UTF-8");
+        } catch (Exception e) {
+            return new ExportResult(false, null, null, null, "UTF-8 encoding failed: " + e.getMessage());
+        }
+        if (reportBytes.length == 0) {
+            return new ExportResult(false, null, null, null, "Probe report is empty.");
+        }
+        if (candidateMountRoots == null || candidateMountRoots.isEmpty()) {
+            return new ExportResult(
+                    false,
+                    null,
+                    null,
+                    null,
+                    "No mounted USB stick found. Insert a FAT32/exFAT USB drive (ensure USB port is in host mode).");
+        }
+        String fileName = (optionalFileName != null && !optionalFileName.trim().isEmpty())
+                ? optionalFileName.trim()
+                : ("obd-uds-probe-"
+                        + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
+                        + ".txt");
+        String lastErr = "unable to write to USB mount";
+        for (String mountRoot : candidateMountRoots) {
+            if (mountRoot == null || mountRoot.isEmpty()) {
+                continue;
+            }
+            try {
+                File rootDir = new File(mountRoot);
+                if (!rootDir.isDirectory()) {
+                    continue;
+                }
+                File targetDir = (subfolderName == null || subfolderName.isEmpty())
+                        ? rootDir
+                        : new File(rootDir, subfolderName);
+                if (!targetDir.isDirectory() && !targetDir.mkdirs()) {
+                    lastErr = "mkdirs failed on " + targetDir.getAbsolutePath();
+                    continue;
+                }
+                File out = writeBytesAtomically(targetDir, fileName, reportBytes);
+                if (out.isFile() && out.length() > 0) {
+                    return new ExportResult(true, out.getAbsolutePath(), null, out.getAbsolutePath(), null);
+                }
+            } catch (Exception e) {
+                lastErr = mountRoot + ": " + e.getClass().getSimpleName()
+                        + (e.getMessage() != null ? " (" + e.getMessage() + ")" : "");
+            }
+        }
+        return new ExportResult(false, null, null, null, "USB probe write failed (" + lastErr + ").");
+    }
+
     public static File writeBytesAtomically(File targetDir, String baseFileName, byte[] data) throws IOException {
         File out = uniqueFile(targetDir, baseFileName);
         File tmp = new File(targetDir, "." + out.getName() + ".part");

@@ -25,11 +25,12 @@ import android.widget.TextView;
 import hmgapi.client.HmgApi;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
 /**
- * Material 3 widescreen dashboard for Brake Light Indicator v0.10.8 on Gen5W (1920x720):
+ * Material 3 widescreen dashboard for Brake Light Indicator v0.10.9 on Gen5W (1920x720):
  *  - Left Control Sidebar: Live brake-lamp & OBD status header card, stadium-pill Material 3
  *    controls (`Mark Log`, `Mode`, `Test (3s)`, `Export USB`, `Upload Cloud`, `Test Cloud`,
  *    `Update Model`, `Clear`, `BLE & Log`, and `Close`), and inline action feedback.
@@ -38,8 +39,8 @@ import java.util.Locale;
  *    `Auto-Hold: ON / OFF / ?` pills) with fresh (`<= 90s` focused) vs carry-forward visual states
  *    and live `Driver vs Model` match feedback.
  *  - Right Full-Height Slot: Full-vertical-height driving-legible Status Monitor Card by default,
- *    plus a hidden toggleable OBD-II BLE & Transition Log panel (`Scan BLE`, `Reconnect`, `Unpair`,
- *    discovered adapters, and scrollable transition log).
+ *    plus toggleable OBD-II BLE & Transition Log (`Scan BLE`, `Reconnect`, `Unpair`, `UDS Probe`)
+ *    and Read-Only OBD UDS (0x22) Regen / Auto-Hold / SCC Diff Probe panels.
  */
 public final class MainActivity extends Activity
         implements BrakeEngine.StateListener, ObdBrakeClient.Listener {
@@ -134,10 +135,12 @@ public final class MainActivity extends Activity
     private GtToggleButton gtBtnAhOff;
     private GtToggleButton gtBtnAhUnset;
 
-    // Right slot: Status Monitor Card (default) + Hidden OBD-II BLE & Log Card
+    // Right slot: Status Monitor Card (default) + Hidden OBD-II BLE & Log Card + OBD UDS Probe Card
     private LinearLayout monitorCard;
     private LinearLayout bleLogCard;
+    private LinearLayout udsProbeCard;
     private boolean bleLogPanelVisible;
+    private boolean udsProbePanelVisible;
 
     private StatusRow rowRealObd;
     private StatusRow rowHmgModel;
@@ -154,6 +157,15 @@ public final class MainActivity extends Activity
     private TextView obdStatusLineText;
     private LinearLayout deviceListContainer;
     private TextView transitionLogText;
+
+    // Hidden OBD UDS (0x22) Regen / Auto-Hold / SCC Diff Probe views
+    private Button udsProbeSweepBtn;
+    private Button udsProbeUploadBtn;
+    private Button udsProbeUsbBtn;
+    private Button udsProbeClearBtn;
+    private TextView udsProbeStatusText;
+    private TextView udsProbeOutputText;
+    private final List<Button> udsProbeSnapButtons = new ArrayList<Button>();
 
     private long lastRightRefreshMs;
     private int lastObservedAutoExportSeq = -1;
@@ -312,6 +324,9 @@ public final class MainActivity extends Activity
             @Override
             public void run() {
                 refreshObdPanel();
+                if (udsProbePanelVisible) {
+                    refreshUdsProbePanel();
+                }
             }
         });
     }
@@ -548,7 +563,12 @@ public final class MainActivity extends Activity
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        setBleLogPanelVisible(!bleLogPanelVisible);
+                        if (udsProbePanelVisible) {
+                            setUdsProbePanelVisible(false);
+                            setBleLogPanelVisible(false);
+                        } else {
+                            setBleLogPanelVisible(!bleLogPanelVisible);
+                        }
                     }
                 });
         sidebar.addView(twoButtonRow(clearBtn, toggleBleLogBtn, pairRowHeight), rowPairLayoutParams());
@@ -580,7 +600,7 @@ public final class MainActivity extends Activity
         configSummaryText.setSingleLine(true);
         configSummaryText.setEllipsize(TextUtils.TruncateAt.END);
         configSummaryText.setPadding(0, 4, 0, 0);
-        configSummaryText.setText("v0.10.8 \u00B7 Model " + engine.getActiveModelBadge());
+        configSummaryText.setText("v0.10.9 \u00B7 Model " + engine.getActiveModelBadge());
         sidebarFooterInfo.addView(configSummaryText);
 
         sidebar.addView(sidebarFooterInfo, new LinearLayout.LayoutParams(
@@ -876,7 +896,7 @@ public final class MainActivity extends Activity
         bleHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView obdTitle = new TextView(this);
-        obdTitle.setText("OBD-II BLE & Transition Log");
+        obdTitle.setText("OBD-II BLE & Log");
         obdTitle.setTextColor(M3_PRIMARY);
         obdTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, widescreen ? 19.5f : 16.0f);
         obdTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -888,6 +908,20 @@ public final class MainActivity extends Activity
         int bleBtnH = widescreen ? 36 : 32;
         float bleBtnFont = widescreen ? 14.5f : 12.5f;
 
+        Button openUdsProbeBtn = m3Button(
+                "UDS Probe",
+                bleBtnFont,
+                M3_PRIMARY_CONTAINER,
+                M3_PRIMARY_CONTAINER_PRESSED,
+                M3_ON_PRIMARY_CONTAINER,
+                1,
+                M3_PRIMARY_BORDER,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        setUdsProbePanelVisible(true);
+                    }
+                });
         scanBleBtn = m3Button(
                 "Scan BLE",
                 bleBtnFont,
@@ -955,6 +989,7 @@ public final class MainActivity extends Activity
                     }
                 });
 
+        bleHeaderRow.addView(openUdsProbeBtn, headerPillParams(bleBtnH));
         bleHeaderRow.addView(scanBleBtn, headerPillParams(bleBtnH));
         bleHeaderRow.addView(reconnBtn, headerPillParams(bleBtnH));
         bleHeaderRow.addView(unpairBtn, headerPillParams(bleBtnH));
@@ -995,8 +1030,208 @@ public final class MainActivity extends Activity
         rightSlot.addView(bleLogCard, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // 3C. Hidden Panel: Read-Only OBD UDS (0x22) Regen / Auto-Hold / SCC Diff Probe
+        udsProbeCard = surfaceCard(M3_SURFACE_CONTAINER_LOW, 24f, 18, 14, 18, 14);
+        udsProbeCard.setVisibility(View.GONE);
+
+        LinearLayout probeHeaderRow = new LinearLayout(this);
+        probeHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
+        probeHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView probeTitle = new TextView(this);
+        probeTitle.setText("OBD UDS Regen Diff Probe (0x22)");
+        probeTitle.setTextColor(M3_PRIMARY);
+        probeTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, widescreen ? 19.0f : 15.5f);
+        probeTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        probeTitle.setSingleLine(true);
+        probeTitle.setEllipsize(TextUtils.TruncateAt.END);
+        probeHeaderRow.addView(probeTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+
+        udsProbeUploadBtn = m3Button(
+                "Upload Cloud",
+                bleBtnFont,
+                M3_PRIMARY_CONTAINER,
+                M3_PRIMARY_CONTAINER_PRESSED,
+                M3_ON_PRIMARY_CONTAINER,
+                1,
+                M3_PRIMARY_BORDER,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        uploadUdsProbeToCloud();
+                    }
+                });
+        udsProbeUsbBtn = m3Button(
+                "Save USB",
+                bleBtnFont,
+                M3_TERTIARY_CONTAINER,
+                M3_TERTIARY_CONTAINER_PRESSED,
+                M3_ON_PRIMARY_CONTAINER,
+                1,
+                M3_PRIMARY_BORDER,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        exportUdsProbeToUsb();
+                    }
+                });
+        Button probeBackBtn = m3Button(
+                "Back",
+                bleBtnFont,
+                M3_SECONDARY_CONTAINER,
+                M3_SECONDARY_CONTAINER_PRESSED,
+                M3_ON_SECONDARY_CONTAINER,
+                1,
+                M3_SECONDARY_BORDER,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        setUdsProbePanelVisible(false);
+                        setBleLogPanelVisible(true);
+                    }
+                });
+        probeHeaderRow.addView(udsProbeUploadBtn, headerPillParams(bleBtnH));
+        probeHeaderRow.addView(udsProbeUsbBtn, headerPillParams(bleBtnH));
+        probeHeaderRow.addView(probeBackBtn, headerPillParams(bleBtnH));
+        udsProbeCard.addView(probeHeaderRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Action row: [1. Sweep & Baseline / Cancel] [Clear] [Live progress / OBD status]
+        LinearLayout probeActionRow = new LinearLayout(this);
+        probeActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        probeActionRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams probeActionLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        probeActionLp.topMargin = 8;
+
+        int sweepBtnH = widescreen ? 40 : 34;
+        udsProbeSweepBtn = m3Button(
+                "1. Sweep & Baseline",
+                widescreen ? 15.5f : 13.0f,
+                M3_PRIMARY_CONTAINER,
+                M3_PRIMARY_CONTAINER_PRESSED,
+                M3_ON_PRIMARY_CONTAINER,
+                1,
+                M3_PRIMARY,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        startOrCancelUdsProbeSweep();
+                    }
+                });
+        udsProbeClearBtn = m3Button(
+                "Clear",
+                bleBtnFont,
+                M3_SURFACE_CONTAINER_HIGH,
+                M3_SURFACE_CONTAINER_HIGHEST,
+                M3_ON_SURFACE_VARIANT,
+                1,
+                M3_OUTLINE_VARIANT,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!engine.getObdUdsProbe().isBusy()) {
+                            engine.getObdUdsProbe().clear();
+                            refreshUdsProbePanel();
+                            actionNoticeText.setText("Cleared OBD UDS probe snapshots.");
+                        }
+                    }
+                });
+        LinearLayout.LayoutParams sweepLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, sweepBtnH);
+        LinearLayout.LayoutParams clearProbeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, sweepBtnH);
+        clearProbeLp.leftMargin = 8;
+        probeActionRow.addView(udsProbeSweepBtn, sweepLp);
+        probeActionRow.addView(udsProbeClearBtn, clearProbeLp);
+
+        udsProbeStatusText = new TextView(this);
+        udsProbeStatusText.setTextColor(M3_ON_SURFACE_VARIANT);
+        udsProbeStatusText.setTextSize(TypedValue.COMPLEX_UNIT_PX, widescreen ? 14.5f : 12.5f);
+        udsProbeStatusText.setMaxLines(2);
+        udsProbeStatusText.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+        statusLp.leftMargin = 12;
+        probeActionRow.addView(udsProbeStatusText, statusLp);
+        udsProbeCard.addView(probeActionRow, probeActionLp);
+
+        // Two rows of labeled snapshot buttons
+        udsProbeSnapButtons.clear();
+        int snapRowH = widescreen ? 40 : 34;
+        float snapFont = widescreen ? 14.5f : 12.0f;
+        udsProbeCard.addView(
+                buildUdsSnapButtonRow(
+                        new String[] { "L0", "L1", "L2", "L3", "i-Pedal", "Auto" },
+                        snapRowH,
+                        snapFont),
+                udsSnapRowParams(8));
+        udsProbeCard.addView(
+                buildUdsSnapButtonRow(
+                        new String[] { "Hold OFF", "Hold ON", "DriveMode", "SCC", "Paddle -", "Custom" },
+                        snapRowH,
+                        snapFont),
+                udsSnapRowParams(6));
+
+        ScrollView probeScroll = new ScrollView(this);
+        probeScroll.setBackground(roundedRect(M3_SURFACE_DIM, 16f, 1, M3_LOG_OUTLINE));
+        probeScroll.setPadding(14, 12, 14, 12);
+        LinearLayout.LayoutParams probeScrollLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f);
+        probeScrollLp.topMargin = 8;
+
+        udsProbeOutputText = new TextView(this);
+        udsProbeOutputText.setTypeface(Typeface.MONOSPACE);
+        udsProbeOutputText.setTextColor(M3_ON_SURFACE);
+        udsProbeOutputText.setTextSize(TypedValue.COMPLEX_UNIT_PX, widescreen ? 13.5f : 11.5f);
+        udsProbeOutputText.setLineSpacing(4.0f, 1.0f);
+        udsProbeOutputText.setText(engine.getObdUdsProbe().buildCompactScreenSummary());
+        probeScroll.addView(udsProbeOutputText);
+        udsProbeCard.addView(probeScroll, probeScrollLp);
+
+        rightSlot.addView(udsProbeCard, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         root.addView(rightSlot, rightSlotLp);
         return root;
+    }
+
+    private LinearLayout buildUdsSnapButtonRow(String[] labels, int heightPx, float fontPx) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < labels.length; i++) {
+            final String lbl = labels[i];
+            Button b = m3Button(
+                    lbl,
+                    fontPx,
+                    M3_SURFACE_CONTAINER_HIGH,
+                    M3_SURFACE_CONTAINER_HIGHEST,
+                    M3_ON_SURFACE,
+                    1,
+                    M3_OUTLINE_VARIANT,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            captureUdsProbeSnapshot("Custom".equals(lbl) ? "" : lbl);
+                        }
+                    });
+            b.setPadding(6, 0, 6, 0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, heightPx, 1.0f);
+            if (i > 0) {
+                lp.leftMargin = 6;
+            }
+            row.addView(b, lp);
+            udsProbeSnapButtons.add(b);
+        }
+        return row;
+    }
+
+    private static LinearLayout.LayoutParams udsSnapRowParams(int topMarginPx) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = topMarginPx;
+        return lp;
     }
 
     private void onConfirmRegenLevelTapped(int level) {
@@ -1022,20 +1257,39 @@ public final class MainActivity extends Activity
 
     private void setBleLogPanelVisible(boolean visible) {
         bleLogPanelVisible = visible;
-        monitorCard.setVisibility(visible ? View.GONE : View.VISIBLE);
-        bleLogCard.setVisibility(visible ? View.VISIBLE : View.GONE);
-        updateBleToggleButtonVisual();
         if (visible) {
+            udsProbePanelVisible = false;
+        }
+        monitorCard.setVisibility((bleLogPanelVisible || udsProbePanelVisible) ? View.GONE : View.VISIBLE);
+        bleLogCard.setVisibility(bleLogPanelVisible ? View.VISIBLE : View.GONE);
+        udsProbeCard.setVisibility(udsProbePanelVisible ? View.VISIBLE : View.GONE);
+        updateBleToggleButtonVisual();
+        if (bleLogPanelVisible) {
             refreshObdPanel();
             setTextIfChanged(transitionLogText, engine.getRecorder().recentTransitionsText(35));
         }
     }
 
+    private void setUdsProbePanelVisible(boolean visible) {
+        udsProbePanelVisible = visible;
+        if (visible) {
+            bleLogPanelVisible = false;
+            engine.setUiFocused(true);
+        }
+        monitorCard.setVisibility((bleLogPanelVisible || udsProbePanelVisible) ? View.GONE : View.VISIBLE);
+        bleLogCard.setVisibility(bleLogPanelVisible ? View.VISIBLE : View.GONE);
+        udsProbeCard.setVisibility(udsProbePanelVisible ? View.VISIBLE : View.GONE);
+        updateBleToggleButtonVisual();
+        if (udsProbePanelVisible) {
+            refreshUdsProbePanel();
+        }
+    }
+
     private void updateBleToggleButtonVisual() {
         boolean scanning = engine.getObdClient().isBleScanning();
-        int nextState = bleLogPanelVisible ? 2 : (scanning ? 1 : 0);
+        int nextState = (bleLogPanelVisible || udsProbePanelVisible) ? 2 : (scanning ? 1 : 0);
         if (nextState == 2) {
-            setTextIfChanged(toggleBleLogBtn, "Hide BLE/Log");
+            setTextIfChanged(toggleBleLogBtn, udsProbePanelVisible ? "Hide Probe" : "Hide BLE/Log");
         } else if (nextState == 1) {
             setTextIfChanged(toggleBleLogBtn, "BLE Scan \u25CF");
         } else {
@@ -1229,7 +1483,7 @@ public final class MainActivity extends Activity
         }
 
         setTextIfChanged(configSummaryText,
-                "v0.10.8 \u00B7 Model " + engine.getActiveModelBadge()
+                "v0.10.9 \u00B7 Model " + engine.getActiveModelBadge()
                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
         setTextIfChanged(modeToggleBtn, sidebarModeLabel(cfg.obdMode));
 
@@ -1583,6 +1837,180 @@ public final class MainActivity extends Activity
         worker.start();
     }
 
+    private void refreshUdsProbePanel() {
+        if (udsProbeStatusText == null || udsProbeOutputText == null) {
+            return;
+        }
+        ObdUdsDiffProbe probe = engine.getObdUdsProbe();
+        ObdBrakeClient obd = engine.getObdClient();
+        boolean busy = probe.isBusy() || obd.isProbeRunning();
+        boolean hasDisc = probe.hasDiscovery();
+        boolean connected = obd.isConnectedForProbe();
+
+        if (busy) {
+            setTextIfChanged(udsProbeSweepBtn, "Cancel");
+            udsProbeSweepBtn.setBackground(m3PillDrawable(
+                    M3_WARNING_CONTAINER, M3_SURFACE_CONTAINER_HIGHEST, 1, M3_WARNING_AMBER));
+            udsProbeSweepBtn.setTextColor(M3_WARNING_AMBER);
+        } else {
+            setTextIfChanged(udsProbeSweepBtn, hasDisc ? "Re-Sweep & Baseline" : "1. Sweep & Baseline");
+            udsProbeSweepBtn.setBackground(m3PillDrawable(
+                    M3_PRIMARY_CONTAINER, M3_PRIMARY_CONTAINER_PRESSED, 1, M3_PRIMARY));
+            udsProbeSweepBtn.setTextColor(M3_ON_PRIMARY_CONTAINER);
+        }
+        udsProbeClearBtn.setEnabled(!busy);
+        udsProbeUploadBtn.setEnabled(!busy && hasDisc);
+        udsProbeUsbBtn.setEnabled(!busy && hasDisc);
+
+        for (int i = 0; i < udsProbeSnapButtons.size(); i++) {
+            Button b = udsProbeSnapButtons.get(i);
+            boolean canSnap = !busy && hasDisc && connected;
+            b.setEnabled(canSnap);
+            b.setAlpha(canSnap ? 1.0f : 0.45f);
+        }
+
+        String obdNote = connected ? "OBD READY" : ("OBD: " + obd.getStatusSummary());
+        setTextIfChanged(udsProbeStatusText, obdNote + "  \u00B7  " + probe.getActiveStatusLine());
+        setTextIfChanged(udsProbeOutputText, probe.buildCompactScreenSummary());
+    }
+
+    private void startOrCancelUdsProbeSweep() {
+        engine.setUiFocused(true);
+        ObdUdsDiffProbe probe = engine.getObdUdsProbe();
+        if (probe.isBusy() || engine.getObdClient().isProbeRunning()) {
+            engine.cancelObdUdsProbe();
+            actionNoticeText.setText("Cancelling OBD UDS probe...");
+            refreshUdsProbePanel();
+            return;
+        }
+        if (!engine.getObdClient().isConnectedForProbe()) {
+            actionNoticeText.setText("Connect VEEPEAK BLE (or 127.0.0.1 bridge) before running UDS probe.");
+            refreshUdsProbePanel();
+            return;
+        }
+        actionNoticeText.setText("Running read-only E-GMP UDS 0x22 sweep & baseline (~12s)...");
+        refreshUdsProbePanel();
+        Thread worker = new Thread("BrakeUdsProbeSweep") {
+            @Override
+            public void run() {
+                final ObdUdsDiffProbe.OperationResult res = engine.runObdUdsDiscovery(
+                        new ObdUdsDiffProbe.ProgressListener() {
+                            private long lastUiMs;
+
+                            @Override
+                            public void onProgress(int completed, int total, final String msg) {
+                                long now = System.currentTimeMillis();
+                                if (now - lastUiMs < 180L && completed < total) {
+                                    return;
+                                }
+                                lastUiMs = now;
+                                uiHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        setTextIfChanged(udsProbeStatusText, msg);
+                                    }
+                                });
+                            }
+                        });
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        actionNoticeText.setText(res.summary);
+                        refreshUdsProbePanel();
+                    }
+                });
+            }
+        };
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void captureUdsProbeSnapshot(final String label) {
+        engine.setUiFocused(true);
+        if (engine.getObdUdsProbe().isBusy() || engine.getObdClient().isProbeRunning()) {
+            return;
+        }
+        final String displayLabel = (label == null || label.isEmpty()) ? "Custom" : label;
+        actionNoticeText.setText("Capturing OBD UDS snapshot [" + displayLabel + "]...");
+        refreshUdsProbePanel();
+        Thread worker = new Thread("BrakeUdsProbeSnap") {
+            @Override
+            public void run() {
+                final ObdUdsDiffProbe.OperationResult res = engine.captureObdUdsSnapshot(
+                        label,
+                        new ObdUdsDiffProbe.ProgressListener() {
+                            @Override
+                            public void onProgress(int completed, int total, final String msg) {
+                                uiHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        setTextIfChanged(udsProbeStatusText, msg);
+                                    }
+                                });
+                            }
+                        });
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        actionNoticeText.setText(res.summary);
+                        refreshUdsProbePanel();
+                    }
+                });
+            }
+        };
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void uploadUdsProbeToCloud() {
+        actionNoticeText.setText("Compressing & uploading OBD UDS probe to GitHub probes/...");
+        Thread worker = new Thread("BrakeUdsProbeCloudUpload") {
+            @Override
+            public void run() {
+                final AutoExportCoordinator.ActionOutcome out = engine.uploadObdUdsProbeToCloud();
+                if (out.ok && out.uploadedToCloud && out.primaryTarget != null) {
+                    try {
+                        String name = out.primaryTarget.substring(out.primaryTarget.lastIndexOf('/') + 1);
+                        HmgApi.toast(MainActivity.this, "Uploaded " + name);
+                    } catch (Exception ignored) {}
+                }
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        actionNoticeText.setText(out.message);
+                        refreshUdsProbePanel();
+                    }
+                });
+            }
+        };
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void exportUdsProbeToUsb() {
+        actionNoticeText.setText("Saving OBD UDS probe report to USB BrakeIndicator/...");
+        Thread worker = new Thread("BrakeUdsProbeUsbExport") {
+            @Override
+            public void run() {
+                final UsbExporter.ExportResult res = engine.exportObdUdsProbeToUsb();
+                if (res.ok && res.csvPath != null) {
+                    try {
+                        HmgApi.toast(MainActivity.this, "Saved " + new File(res.csvPath).getName());
+                    } catch (Exception ignored) {}
+                }
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        actionNoticeText.setText(res.ok ? ("Saved probe: " + res.csvPath) : res.errorMessage);
+                        refreshUdsProbePanel();
+                    }
+                });
+            }
+        };
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     private void updateBrakeModelNow() {
         actionNoticeText.setText("Checking GitHub ota channel for signed brake model update...");
         Thread worker = new Thread("BrakeModelUpdate") {
@@ -1602,7 +2030,7 @@ public final class MainActivity extends Activity
                                 : "";
                         actionNoticeText.setText(out.message + suffix);
                         setTextIfChanged(configSummaryText,
-                                "v0.10.8 \u00B7 Model " + engine.getActiveModelBadge()
+                                "v0.10.9 \u00B7 Model " + engine.getActiveModelBadge()
                                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
                         if (bleLogPanelVisible) {
                             setTextIfChanged(transitionLogText, engine.getRecorder().recentTransitionsText(35));
@@ -1625,7 +2053,7 @@ public final class MainActivity extends Activity
                     public void run() {
                         actionNoticeText.setText(out.message);
                         setTextIfChanged(configSummaryText,
-                                "v0.10.8 \u00B7 Model " + engine.getActiveModelBadge()
+                                "v0.10.9 \u00B7 Model " + engine.getActiveModelBadge()
                                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
                         if (bleLogPanelVisible) {
                             setTextIfChanged(transitionLogText, engine.getRecorder().recentTransitionsText(35));

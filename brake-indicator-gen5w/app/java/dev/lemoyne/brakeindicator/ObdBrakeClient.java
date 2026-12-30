@@ -10,6 +10,7 @@ import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -53,6 +54,10 @@ public final class ObdBrakeClient {
 
     public interface DiagnosticLogger {
         void onDiagnostic(long monoMs, String message);
+    }
+
+    public interface ProbeTask {
+        void run(ObdUdsDiffProbe.Transport transport);
     }
 
     public static final class DiscoveredDevice {
@@ -195,6 +200,21 @@ public final class ObdBrakeClient {
     private volatile String statusSummary = "Unpaired (Scan BLE or 127.0.0.1:35000)";
     private volatile float pollHz = 0.0f;
     private volatile BrakeEvaluator.ObdSample latestSample = BrakeEvaluator.ObdSample.disconnected();
+
+    // Exclusive read-only UDS 0x22 probe handshake (serialized on active BLE/bridge poll thread)
+    private static final class ProbeJob {
+        final ProbeTask task;
+        boolean started;
+        boolean done;
+
+        ProbeJob(ProbeTask task) {
+            this.task = task;
+        }
+    }
+
+    private final Object probeLock = new Object();
+    private ProbeJob activeProbeJob = null;
+    private volatile boolean probeRunning = false;
 
     public ObdBrakeClient(PairingStore store) {
         this(store, false);
@@ -503,6 +523,105 @@ public final class ObdBrakeClient {
 
     public String getPairedName() {
         return pairedName;
+    }
+
+    public boolean isConnectedForProbe() {
+        if (!enabled || stopped.get()) {
+            return false;
+        }
+        if (bleConnected && bleBinding != null && bleSession != null && bleSession.isOpen()) {
+            return true;
+        }
+        Socket sock = activeBridgeSocket;
+        return bridgeConnected && sock != null && !sock.isClosed();
+    }
+
+    public boolean isProbeRunning() {
+        return probeRunning;
+    }
+
+    /**
+     * Runs a read-only UDS {@code 0x22} probe exclusively on the active BLE or {@code 127.0.0.1}
+     * bridge poll thread, pausing {@code 22BC06} polling cleanly with zero GATT/socket interleaving
+     * and unconditionally restoring {@code ATST19 / ATSH770 / ATCRA778} before resuming.
+     *
+     * @return true if the probe task was picked up and executed; false if OBD was disconnected,
+     *         another probe was already running, or the poll loop did not acquire within timeout.
+     */
+    public boolean runExclusiveProbe(ProbeTask task, long acquireTimeoutMs) {
+        if (task == null || !isConnectedForProbe()) {
+            return false;
+        }
+        ProbeJob job = new ProbeJob(task);
+        synchronized (probeLock) {
+            if (activeProbeJob != null) {
+                return false;
+            }
+            activeProbeJob = job;
+            probeLock.notifyAll();
+            long acquireDeadline = System.currentTimeMillis() + Math.max(400L, acquireTimeoutMs);
+            while (!job.done) {
+                if (!job.started) {
+                    long rem = acquireDeadline - System.currentTimeMillis();
+                    if (rem <= 0L || !isConnectedForProbe()) {
+                        if (activeProbeJob == job) {
+                            activeProbeJob = null;
+                        }
+                        return false;
+                    }
+                    try {
+                        probeLock.wait(Math.min(rem, 250L));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        if (activeProbeJob == job && !job.started) {
+                            activeProbeJob = null;
+                            return false;
+                        }
+                    }
+                } else {
+                    try {
+                        probeLock.wait(500L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+            return job.started;
+        }
+    }
+
+    /**
+     * Test-only helper: pre-queues a probe task before calling {@link #tryRunLoopbackBridgeSession(int)}
+     * so host-JVM unit tests can verify exclusive probe execution + {@code 770/778} restoration deterministically.
+     */
+    void queuePendingProbeForTest(ProbeTask task) {
+        synchronized (probeLock) {
+            activeProbeJob = task == null ? null : new ProbeJob(task);
+            probeLock.notifyAll();
+        }
+    }
+
+    private void wakeProbeWaiters() {
+        synchronized (probeLock) {
+            probeLock.notifyAll();
+        }
+    }
+
+    private void sleepUnlessProbeQueued(long maxWaitMs) {
+        if (maxWaitMs <= 0L || stopped.get()) return;
+        long deadline = System.currentTimeMillis() + maxWaitMs;
+        synchronized (probeLock) {
+            while (activeProbeJob == null && !stopped.get() && enabled) {
+                long rem = deadline - System.currentTimeMillis();
+                if (rem <= 0L) break;
+                try {
+                    probeLock.wait(rem);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
     }
 
     public List<DiscoveredDevice> getDiscoveredDevices() {
@@ -1142,6 +1261,11 @@ public final class ObdBrakeClient {
         long lastBridgeProbeMs = windowStartMs;
 
         while (bleConnected && bleBinding != null && enabled && vehiclePowerOn && !stopped.get()) {
+            if (maybeRunPendingProbeOnBle()) {
+                noDataStreak = 0;
+                promptTimeoutStreak = 0;
+                continue;
+            }
             long nowCheck = System.currentTimeMillis();
             if (!testMode && nowCheck - lastBridgeProbeMs >= 10000L && nowCheck >= bridgeRetryAfterMs) {
                 lastBridgeProbeMs = nowCheck;
@@ -1188,7 +1312,7 @@ public final class ObdBrakeClient {
                         reading.pedalBit);
                 statusSummary = "BLE @hmgapi-ble (" + shortName(pairedName, pairedMac) + ")";
                 notifyListeners();
-                sleepQuiet(15L);
+                sleepUnlessProbeQueued(15L);
             } else {
                 noDataStreak++;
                 if (noDataStreak >= 3) {
@@ -1204,9 +1328,9 @@ public final class ObdBrakeClient {
                     latestSample = BrakeEvaluator.ObdSample.disconnected();
                     statusSummary = "BLE Standby (IG OFF)";
                     notifyListeners();
-                    sleepQuiet(5000L);
+                    sleepUnlessProbeQueued(5000L);
                 } else {
-                    sleepQuiet(150L);
+                    sleepUnlessProbeQueued(150L);
                 }
             }
         }
@@ -1214,7 +1338,51 @@ public final class ObdBrakeClient {
         if (!bridgeConnected) {
             latestSample = BrakeEvaluator.ObdSample.disconnected();
         }
+        wakeProbeWaiters();
         notifyListeners();
+    }
+
+    private boolean maybeRunPendingProbeOnBle() {
+        final ProbeJob job;
+        synchronized (probeLock) {
+            if (activeProbeJob == null || activeProbeJob.started || activeProbeJob.done) {
+                return false;
+            }
+            job = activeProbeJob;
+            job.started = true;
+        }
+        probeRunning = true;
+        statusSummary = "OBD UDS Probe (BLE read-only 0x22)...";
+        notifyListeners();
+        try {
+            job.task.run(new ObdUdsDiffProbe.Transport() {
+                @Override
+                public String sendProbeCommand(String cmd, long timeoutMs) {
+                    return sendBleProbeCommandBlocking(cmd, timeoutMs);
+                }
+            });
+        } catch (Throwable ignored) {
+        } finally {
+            // Always restore IGMP 770 -> 778 fast brake-lamp polling state
+            try {
+                if (bleConnected && bleBinding != null && enabled && !stopped.get()) {
+                    sendBleCommandBlocking("ATST19", 700L);
+                    sendBleCommandBlocking("ATSH770", 700L);
+                    sendBleCommandBlocking("ATCRA778", 700L);
+                }
+            } catch (Throwable ignored) {
+            }
+            probeRunning = false;
+            synchronized (probeLock) {
+                job.done = true;
+                if (activeProbeJob == job) {
+                    activeProbeJob = null;
+                }
+                probeLock.notifyAll();
+            }
+            notifyListeners();
+        }
+        return true;
     }
 
     private String probeBleCandidate(Elm327BrakeProtocol.GattBinding candidate) {
@@ -1270,6 +1438,17 @@ public final class ObdBrakeClient {
         if (!Elm327BrakeProtocol.isSafeCommand(cmd)) {
             return null;
         }
+        return sendBleCommandInternal(cmd, timeoutMs);
+    }
+
+    private String sendBleProbeCommandBlocking(String cmd, long timeoutMs) {
+        if (!Elm327BrakeProtocol.isSafeProbeCommand(cmd)) {
+            return null;
+        }
+        return sendBleCommandInternal(cmd, timeoutMs);
+    }
+
+    private String sendBleCommandInternal(String cmd, long timeoutMs) {
         Elm327BrakeProtocol.GattBinding b = bleBinding;
         String mac = pairedMac;
         Ble s = bleSession;
@@ -1377,6 +1556,10 @@ public final class ObdBrakeClient {
             long windowStartMs = System.currentTimeMillis();
 
             while (enabled && !stopped.get() && !sock.isClosed()) {
+                if (maybeRunPendingProbeOnBridge(in, out, promptBuf, sock)) {
+                    noDataStreak = 0;
+                    continue;
+                }
                 String raw = sendSocketElmCommand(in, out, promptBuf, Elm327BrakeProtocol.CMD_IGMP_BRAKE_LAMP, 650L);
                 if (raw == null) {
                     break;
@@ -1404,7 +1587,7 @@ public final class ObdBrakeClient {
                     if (testMode) {
                         return true;
                     }
-                    sleepQuiet(20L);
+                    sleepUnlessProbeQueued(20L);
                 } else {
                     noDataStreak++;
                     if (noDataStreak >= 3) {
@@ -1415,9 +1598,9 @@ public final class ObdBrakeClient {
                         if (testMode) {
                             return false;
                         }
-                        sleepQuiet(4000L);
+                        sleepUnlessProbeQueued(4000L);
                     } else {
-                        sleepQuiet(150L);
+                        sleepUnlessProbeQueued(150L);
                     }
                 }
             }
@@ -1434,7 +1617,76 @@ public final class ObdBrakeClient {
                 latestSample = BrakeEvaluator.ObdSample.disconnected();
             }
             try { sock.close(); } catch (Throwable ignored) {}
+            wakeProbeWaiters();
             notifyListeners();
+        }
+    }
+
+    private boolean maybeRunPendingProbeOnBridge(
+            final InputStream in,
+            final OutputStream out,
+            final Elm327BrakeProtocol.PromptBuffer promptBuf,
+            final Socket sock) {
+        final ProbeJob job;
+        synchronized (probeLock) {
+            if (activeProbeJob == null || activeProbeJob.started || activeProbeJob.done) {
+                return false;
+            }
+            job = activeProbeJob;
+            job.started = true;
+        }
+        probeRunning = true;
+        statusSummary = "OBD UDS Probe (bridge read-only 0x22)...";
+        notifyListeners();
+        try {
+            job.task.run(new ObdUdsDiffProbe.Transport() {
+                @Override
+                public String sendProbeCommand(String cmd, long timeoutMs) {
+                    return sendSocketProbeCommand(in, out, promptBuf, sock, cmd, timeoutMs);
+                }
+            });
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                if (!sock.isClosed() && enabled && !stopped.get()) {
+                    sock.setSoTimeout(1200);
+                    sendSocketElmCommand(in, out, promptBuf, "ATST19", 700L);
+                    sendSocketElmCommand(in, out, promptBuf, "ATSH770", 700L);
+                    sendSocketElmCommand(in, out, promptBuf, "ATCRA778", 700L);
+                }
+            } catch (Throwable ignored) {
+            }
+            probeRunning = false;
+            synchronized (probeLock) {
+                job.done = true;
+                if (activeProbeJob == job) {
+                    activeProbeJob = null;
+                }
+                probeLock.notifyAll();
+            }
+            notifyListeners();
+        }
+        return true;
+    }
+
+    private static String sendSocketProbeCommand(
+            InputStream in,
+            OutputStream out,
+            Elm327BrakeProtocol.PromptBuffer promptBuf,
+            Socket sock,
+            String cmd,
+            long timeoutMs) {
+        if (!Elm327BrakeProtocol.isSafeProbeCommand(cmd)) {
+            return null;
+        }
+        try {
+            int soMs = (int) Math.max(400L, Math.min(2500L, timeoutMs));
+            sock.setSoTimeout(soMs);
+            return sendSocketCommandInternal(in, out, promptBuf, cmd, timeoutMs);
+        } catch (SocketTimeoutException ste) {
+            return null;
+        } catch (IOException ioe) {
+            return null;
         }
     }
 
@@ -1447,11 +1699,20 @@ public final class ObdBrakeClient {
         if (!Elm327BrakeProtocol.isSafeCommand(cmd)) {
             return null;
         }
+        return sendSocketCommandInternal(in, out, promptBuf, cmd, timeoutMs);
+    }
+
+    private static String sendSocketCommandInternal(
+            InputStream in,
+            OutputStream out,
+            Elm327BrakeProtocol.PromptBuffer promptBuf,
+            String cmd,
+            long timeoutMs) throws IOException {
         promptBuf.reset();
         out.write((cmd.trim() + "\r").getBytes(Elm327BrakeProtocol.ASCII));
         out.flush();
 
-        byte[] buf = new byte[128];
+        byte[] buf = new byte[256];
         long deadline = System.currentTimeMillis() + Math.max(150L, timeoutMs);
         while (System.currentTimeMillis() < deadline) {
             int n = in.read(buf);

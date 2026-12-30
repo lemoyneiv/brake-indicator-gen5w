@@ -392,16 +392,29 @@ public final class Elm327BrakeProtocol {
     }
 
     /**
-     * Strict read-only guardrail for the on-car OBD UDS diff probe.
+     * Returns true when an 8-bit KWP2000 Service {@code 0x21} ReadDataByLocalIdentifier LID is safe
+     * to read. Strictly limits to {@code 0x01..0x7F}, excluding {@code 0x80..0xFF} identification /
+     * VIN / serial blocks.
+     */
+    public static boolean isSafeKwp21Lid(int lid) {
+        return lid >= 0x01 && lid <= 0x7F;
+    }
+
+    /**
+     * Strict read-only guardrail for the on-car OBD UDS/KWP diff probe.
      * Allows ONLY:
      *  - Explicit ELM327 diagnostic header/filter/timing commands ({@code ATSH7xx}, {@code ATCRA7xx},
      *    {@code ATSTxx}, {@code ATCAF1}, {@code ATCFC1}, {@code ATH1}, {@code ATS0}, {@code ATL0},
      *    {@code ATE0}, {@code ATAT1}, {@code ATI})
      *  - 6-hex-char UDS {@code 0x22} ReadDataByIdentifier queries ({@code 22XXXX}) passing
      *    {@link #isSafeProbeDid(int)}
+     *  - 4-hex-char KWP2000 {@code 0x21} ReadDataByLocalIdentifier queries ({@code 21XX}) passing
+     *    {@link #isSafeKwp21Lid(int)}
      *
-     * Blocks all writes ({@code 2E}), IOControl ({@code 2F}), routines ({@code 31}), resets ({@code 11}),
-     * clear DTC ({@code 14}), session control ({@code 10}), security access ({@code 27}), and VIN/ID reads.
+     * Blocks all writes ({@code 2E}, {@code 3B}), IOControl ({@code 2F}, {@code 30}), routines
+     * ({@code 31}), resets ({@code 11}), clear DTC ({@code 14}), session control ({@code 10}),
+     * security access ({@code 27}), and VIN/ID reads ({@code 0902}, {@code 1A90}, {@code 2180..FF},
+     * {@code 22F100..FF}).
      */
     public static boolean isSafeProbeCommand(String cmd) {
         if (cmd == null) return false;
@@ -436,11 +449,15 @@ public final class Elm327BrakeProtocol {
             int did = Integer.parseInt(norm.substring(2), 16);
             return isSafeProbeDid(did);
         }
+        if (norm.length() == 4 && norm.startsWith("21") && isAllHex(norm)) {
+            int lid = Integer.parseInt(norm.substring(2), 16);
+            return isSafeKwp21Lid(lid);
+        }
         return false;
     }
 
     /**
-     * Decoded result of a single read-only UDS {@code 0x22} query.
+     * Decoded result of a single read-only UDS {@code 0x22} or KWP {@code 0x21} query.
      */
     public static final class Uds22Result {
         public enum Kind {
@@ -453,7 +470,7 @@ public final class Elm327BrakeProtocol {
         public final Kind kind;
         public final int canId;
         public final int nrc;
-        public final byte[] payload; // full UDS payload starting at 0x62, didHi, didLo, data...
+        public final byte[] payload; // UDS: [0x62, didHi, didLo, data...]; KWP21: [0x61, lid, data...]
 
         public Uds22Result(Kind kind, int canId, int nrc, byte[] payload) {
             this.kind = kind;
@@ -516,6 +533,66 @@ public final class Elm327BrakeProtocol {
                 return new Uds22Result(Uds22Result.Kind.POSITIVE, m.canId, -1, copy);
             }
             if (sid == 0x7F && (u[1] & 0xFF) == 0x22 && firstNrc < 0) {
+                firstNrc = u[2] & 0xFF;
+                firstNrcCanId = m.canId;
+            }
+        }
+        if (firstNrc >= 0) {
+            return new Uds22Result(Uds22Result.Kind.NEGATIVE_NRC, firstNrcCanId, firstNrc, null);
+        }
+        if (sawAllAa) {
+            return new Uds22Result(Uds22Result.Kind.ALL_AA_PADDING, expectedRxCanId, -1, null);
+        }
+        return new Uds22Result(Uds22Result.Kind.NO_DATA, -1, -1, null);
+    }
+
+    /**
+     * Decodes a raw ELM327 response to a read-only KWP2000 {@code 21XX} query, matching positive
+     * {@code 61 XX ...} payloads and {@code 7F 21 <NRC>} negative responses.
+     */
+    public static Uds22Result decodeKwp21Response(String rawResponse, int expectedRxCanId, int expectedLid) {
+        if (rawResponse == null || isErrorOrNoData(rawResponse)) {
+            return new Uds22Result(Uds22Result.Kind.NO_DATA, -1, -1, null);
+        }
+        List<IsoTpMessage> msgs = parseIsoTpMessages(rawResponse, true);
+        if (msgs.isEmpty()) {
+            msgs = parseIsoTpMessages(rawResponse, false);
+        }
+        int lid = expectedLid & 0xFF;
+        int firstNrc = -1;
+        int firstNrcCanId = -1;
+        boolean sawAllAa = false;
+
+        for (int i = 0; i < msgs.size(); i++) {
+            IsoTpMessage m = msgs.get(i);
+            if (m == null || m.payload == null || m.payload.length < 3) {
+                continue;
+            }
+            if (expectedRxCanId > 0 && m.canId != -1 && m.canId != expectedRxCanId) {
+                continue;
+            }
+            byte[] u = m.payload;
+            int sid = u[0] & 0xFF;
+            if (sid == 0x61 && (u[1] & 0xFF) == lid) {
+                int dataLen = u.length - 2;
+                if (dataLen >= 4) {
+                    boolean allAa = true;
+                    for (int k = 2; k < u.length; k++) {
+                        if ((u[k] & 0xFF) != 0xAA) {
+                            allAa = false;
+                            break;
+                        }
+                    }
+                    if (allAa) {
+                        sawAllAa = true;
+                        continue;
+                    }
+                }
+                byte[] copy = new byte[u.length];
+                System.arraycopy(u, 0, copy, 0, u.length);
+                return new Uds22Result(Uds22Result.Kind.POSITIVE, m.canId, -1, copy);
+            }
+            if (sid == 0x7F && (u[1] & 0xFF) == 0x21 && firstNrc < 0) {
                 firstNrc = u[2] & 0xFF;
                 firstNrcCanId = m.canId;
             }
@@ -657,8 +734,8 @@ public final class Elm327BrakeProtocol {
             if (upper.startsWith("SEARCHING")
                     || upper.startsWith("AT")
                     || upper.startsWith("22BC06")
-                    || (compact.length() == 6
-                            && compact.startsWith("22")
+                    || (((compact.length() == 6 && compact.startsWith("22"))
+                                    || (compact.length() == 4 && compact.startsWith("21")))
                             && isAllHex(compact)
                             && !builders.containsKey(Integer.valueOf(-1)))
                     || upper.equals("OK")

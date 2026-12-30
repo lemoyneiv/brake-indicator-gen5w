@@ -30,7 +30,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Material 3 widescreen dashboard for Brake Light Indicator v0.10.9 on Gen5W (1920x720):
+ * Material 3 widescreen dashboard for Brake Light Indicator v0.10.10 on Gen5W (1920x720):
  *  - Left Control Sidebar: Live brake-lamp & OBD status header card, stadium-pill Material 3
  *    controls (`Mark Log`, `Mode`, `Test (3s)`, `Export USB`, `Upload Cloud`, `Test Cloud`,
  *    `Update Model`, `Clear`, `BLE & Log`, and `Close`), and inline action feedback.
@@ -600,7 +600,7 @@ public final class MainActivity extends Activity
         configSummaryText.setSingleLine(true);
         configSummaryText.setEllipsize(TextUtils.TruncateAt.END);
         configSummaryText.setPadding(0, 4, 0, 0);
-        configSummaryText.setText("v0.10.9 \u00B7 Model " + engine.getActiveModelBadge());
+        configSummaryText.setText("v0.10.10 \u00B7 Model " + engine.getActiveModelBadge());
         sidebarFooterInfo.addView(configSummaryText);
 
         sidebar.addView(sidebarFooterInfo, new LinearLayout.LayoutParams(
@@ -1030,7 +1030,7 @@ public final class MainActivity extends Activity
         rightSlot.addView(bleLogCard, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 3C. Hidden Panel: Read-Only OBD UDS (0x22) Regen / Auto-Hold / SCC Diff Probe
+        // 3C. Hidden Panel: Read-Only OBD UDS/KWP (0x22/0x21) Regen / Auto-Hold / SCC Diff Probe
         udsProbeCard = surfaceCard(M3_SURFACE_CONTAINER_LOW, 24f, 18, 14, 18, 14);
         udsProbeCard.setVisibility(View.GONE);
 
@@ -1039,7 +1039,7 @@ public final class MainActivity extends Activity
         probeHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView probeTitle = new TextView(this);
-        probeTitle.setText("OBD UDS Regen Diff Probe (0x22)");
+        probeTitle.setText("OBD UDS/KWP Regen Probe (0x22/0x21)");
         probeTitle.setTextColor(M3_PRIMARY);
         probeTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, widescreen ? 19.0f : 15.5f);
         probeTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1097,7 +1097,7 @@ public final class MainActivity extends Activity
         udsProbeCard.addView(probeHeaderRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Action row: [1. Sweep & Baseline / Cancel] [Clear] [Live progress / OBD status]
+        // Action row: [1. Wide Sweep & Baseline / Cancel] [Clear] [Live progress / OBD status]
         LinearLayout probeActionRow = new LinearLayout(this);
         probeActionRow.setOrientation(LinearLayout.HORIZONTAL);
         probeActionRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1107,7 +1107,7 @@ public final class MainActivity extends Activity
 
         int sweepBtnH = widescreen ? 40 : 34;
         udsProbeSweepBtn = m3Button(
-                "1. Sweep & Baseline",
+                "1. Wide Sweep & Baseline",
                 widescreen ? 15.5f : 13.0f,
                 M3_PRIMARY_CONTAINER,
                 M3_PRIMARY_CONTAINER_PRESSED,
@@ -1483,7 +1483,7 @@ public final class MainActivity extends Activity
         }
 
         setTextIfChanged(configSummaryText,
-                "v0.10.9 \u00B7 Model " + engine.getActiveModelBadge()
+                "v0.10.10 \u00B7 Model " + engine.getActiveModelBadge()
                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
         setTextIfChanged(modeToggleBtn, sidebarModeLabel(cfg.obdMode));
 
@@ -1853,7 +1853,7 @@ public final class MainActivity extends Activity
                     M3_WARNING_CONTAINER, M3_SURFACE_CONTAINER_HIGHEST, 1, M3_WARNING_AMBER));
             udsProbeSweepBtn.setTextColor(M3_WARNING_AMBER);
         } else {
-            setTextIfChanged(udsProbeSweepBtn, hasDisc ? "Re-Sweep & Baseline" : "1. Sweep & Baseline");
+            setTextIfChanged(udsProbeSweepBtn, hasDisc ? "Re-Sweep & Baseline" : "1. Wide Sweep & Baseline");
             udsProbeSweepBtn.setBackground(m3PillDrawable(
                     M3_PRIMARY_CONTAINER, M3_PRIMARY_CONTAINER_PRESSED, 1, M3_PRIMARY));
             udsProbeSweepBtn.setTextColor(M3_ON_PRIMARY_CONTAINER);
@@ -1879,16 +1879,16 @@ public final class MainActivity extends Activity
         ObdUdsDiffProbe probe = engine.getObdUdsProbe();
         if (probe.isBusy() || engine.getObdClient().isProbeRunning()) {
             engine.cancelObdUdsProbe();
-            actionNoticeText.setText("Cancelling OBD UDS probe...");
+            actionNoticeText.setText("Cancelling OBD UDS/KWP probe...");
             refreshUdsProbePanel();
             return;
         }
         if (!engine.getObdClient().isConnectedForProbe()) {
-            actionNoticeText.setText("Connect VEEPEAK BLE (or 127.0.0.1 bridge) before running UDS probe.");
+            actionNoticeText.setText("Connect VEEPEAK BLE (or 127.0.0.1 bridge) before running probe.");
             refreshUdsProbePanel();
             return;
         }
-        actionNoticeText.setText("Running read-only E-GMP UDS 0x22 sweep & baseline (~12s)...");
+        actionNoticeText.setText("Running read-only 16-ECU E-GMP UDS 0x22 / KWP 0x21 sweep (~90s)...");
         refreshUdsProbePanel();
         Thread worker = new Thread("BrakeUdsProbeSweep") {
             @Override
@@ -2030,7 +2030,7 @@ public final class MainActivity extends Activity
                                 : "";
                         actionNoticeText.setText(out.message + suffix);
                         setTextIfChanged(configSummaryText,
-                                "v0.10.9 \u00B7 Model " + engine.getActiveModelBadge()
+                                "v0.10.10 \u00B7 Model " + engine.getActiveModelBadge()
                                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
                         if (bleLogPanelVisible) {
                             setTextIfChanged(transitionLogText, engine.getRecorder().recentTransitionsText(35));
@@ -2053,7 +2053,7 @@ public final class MainActivity extends Activity
                     public void run() {
                         actionNoticeText.setText(out.message);
                         setTextIfChanged(configSummaryText,
-                                "v0.10.9 \u00B7 Model " + engine.getActiveModelBadge()
+                                "v0.10.10 \u00B7 Model " + engine.getActiveModelBadge()
                                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
                         if (bleLogPanelVisible) {
                             setTextIfChanged(transitionLogText, engine.getRecorder().recentTransitionsText(35));

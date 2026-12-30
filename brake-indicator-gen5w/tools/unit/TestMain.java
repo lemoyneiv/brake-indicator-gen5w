@@ -125,6 +125,7 @@ public final class TestMain {
         testV0107HomeWifiRoutingAndRilCarrierDns();
         testV0108HomeWifiDiskSpoolIgOffAndLteBackoff();
         testV0109ObdUdsDiffProbeSafetySweepAndUpload();
+        testV01010WiderEgmpUdsKwpProbeAndGuardrails();
 
         System.out.println(passed + " ok, " + failed + " failed");
         if (failed > 0) {
@@ -6928,6 +6929,214 @@ public final class TestMain {
         } finally {
             deleteRecursive(tmpDir);
         }
+    }
+
+    private static void testV01010WiderEgmpUdsKwpProbeAndGuardrails() throws Exception {
+        // 1. KWP2000 0x21 read-only guardrails vs write/IOControl/VIN blocks
+        eq("v0.10.10 Normal isSafeCommand stays locked to 22BC06 (rejects KWP 2101)",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeCommand("2101")));
+        eq("v0.10.10 Probe allows read-only KWP 2101",
+                Boolean.TRUE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("2101")));
+        eq("v0.10.10 Probe allows upper safe KWP 217F",
+                Boolean.TRUE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("217F")));
+        eq("v0.10.10 Probe blocks KWP 2100",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("2100")));
+        eq("v0.10.10 Probe blocks KWP 2180 identification/VIN range",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("2180")));
+        eq("v0.10.10 Probe blocks KWP 2190 VIN",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("2190")));
+        eq("v0.10.10 Probe blocks KWP 21FF",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("21FF")));
+        eq("v0.10.10 Probe blocks KWP WriteDataByLocalIdentifier 3B0100",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("3B0100")));
+        eq("v0.10.10 Probe blocks KWP IOControl 300103",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("300103")));
+        eq("v0.10.10 Probe blocks KWP ReadEcuIdentification 1A90",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeProbeCommand("1A90")));
+
+        // 2. KWP 0x21 response decoder (echoed multi-frame, short SF, NRC 0x11, all-0xAA padding)
+        Elm327BrakeProtocol.Uds22Result kwpMulti = Elm327BrakeProtocol.decodeKwp21Response(
+                "2101\r\n7EA100A610111223344\r\n7EA2155667788AAAAAA", 0x7EA, 0x01);
+        eq("v0.10.10 Multi-frame KWP 2101 with echoed request decodes POSITIVE (10 bytes, data at [2])",
+                Boolean.TRUE,
+                Boolean.valueOf(kwpMulti.kind == Elm327BrakeProtocol.Uds22Result.Kind.POSITIVE
+                        && kwpMulti.payload != null
+                        && kwpMulti.payload.length == 10
+                        && (kwpMulti.payload[0] & 0xFF) == 0x61
+                        && (kwpMulti.payload[1] & 0xFF) == 0x01
+                        && (kwpMulti.payload[2] & 0xFF) == 0x11
+                        && (kwpMulti.payload[9] & 0xFF) == 0x88));
+
+        Elm327BrakeProtocol.Uds22Result kwpShort = Elm327BrakeProtocol.decodeKwp21Response(
+                "7EA03610205AAAAAA", 0x7EA, 0x02);
+        eq("v0.10.10 Single-frame 3-byte KWP 2102 decodes POSITIVE (payload[2]=0x05)",
+                Boolean.TRUE,
+                Boolean.valueOf(kwpShort.kind == Elm327BrakeProtocol.Uds22Result.Kind.POSITIVE
+                        && kwpShort.payload != null
+                        && kwpShort.payload.length == 3
+                        && (kwpShort.payload[2] & 0xFF) == 0x05));
+
+        Elm327BrakeProtocol.Uds22Result kwpNrc11 = Elm327BrakeProtocol.decodeKwp21Response(
+                "7CE037F2111AAAAAAAA", 0x7CE, 0x01);
+        eq("v0.10.10 KWP 7F 21 11 decodes as NEGATIVE_NRC (0x11)",
+                Boolean.TRUE,
+                Boolean.valueOf(kwpNrc11.kind == Elm327BrakeProtocol.Uds22Result.Kind.NEGATIVE_NRC
+                        && kwpNrc11.nrc == 0x11));
+
+        Elm327BrakeProtocol.Uds22Result kwpAa = Elm327BrakeProtocol.decodeKwp21Response(
+                "7EA066101AAAAAAAA", 0x7EA, 0x01);
+        eq("v0.10.10 KWP all-0xAA sleep payload rejected as ALL_AA_PADDING",
+                Elm327BrakeProtocol.Uds22Result.Kind.ALL_AA_PADDING, kwpAa.kind);
+
+        // 3. Simulated wider sweep: KWP 2101 regen diff at uds[2], KWP NRC 0x11 1-strike skip,
+        //    gated NRC 0x22/0x33 per-DID logging, and 3-strike absent-ECU skip covering KWP list.
+        List<ObdUdsDiffProbe.EcuTarget> wideTargets = Arrays.asList(
+                new ObdUdsDiffProbe.EcuTarget("VCU", "VCU KWP sim", 0x7E2, 0x7EA, 1,
+                        new int[] { 0xE020 },
+                        new int[] { 0x01, 0x02 }),
+                new ObdUdsDiffProbe.EcuTarget("CLU", "CLU gated + NRC11 sim", 0x7C6, 0x7CE, 4,
+                        new int[] { 0xB015, 0xB016, 0xB017 },
+                        new int[] { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 }),
+                new ObdUdsDiffProbe.EcuTarget("ECU7", "Silent ECU7 sim", 0x7E7, 0x7EF, 13,
+                        new int[] { 0x0100, 0x0101, 0x0102, 0x0103, 0x0104 },
+                        new int[] { 0x01, 0x02, 0x03, 0x04 }));
+
+        final int[] kwpRegenVal = { 0x10 };
+        final int[] kwpNoisyVal = { 0x50 };
+        final int[] cluKwpCount = { 0 };
+        final int[] ecu7Count = { 0 };
+        final String[] hdr = { "770" };
+
+        ObdUdsDiffProbe.Transport simTransport = new ObdUdsDiffProbe.Transport() {
+            @Override
+            public String sendProbeCommand(String cmd, long timeoutMs) {
+                if (cmd.startsWith("ATSH")) {
+                    hdr[0] = cmd.substring(4);
+                    return "OK";
+                }
+                if (cmd.startsWith("AT")) {
+                    return "OK";
+                }
+                if ("7E2".equals(hdr[0])) {
+                    if ("2101".equals(cmd)) {
+                        kwpNoisyVal[0] = (kwpNoisyVal[0] + 1) & 0xFF;
+                        // 6-byte KWP payload: 61 01 [uds[2]=REGEN] [uds[3]=NOISY] 00 01
+                        return String.format(java.util.Locale.US, "7EA066101%02X%02X0001AA",
+                                Integer.valueOf(kwpRegenVal[0]),
+                                Integer.valueOf(kwpNoisyVal[0]));
+                    }
+                    if (cmd.startsWith("21")) {
+                        return "7EA037F2131AAAAAAAA";
+                    }
+                    return "7EA037F2231AAAAAAAA";
+                }
+                if ("7C6".equals(hdr[0])) {
+                    if ("22B015".equals(cmd)) return "7CE037F2222AAAAAAAA"; // conditionsNotCorrect
+                    if ("22B016".equals(cmd)) return "7CE037F2233AAAAAAAA"; // securityAccessDenied
+                    if ("22B017".equals(cmd)) return "7CE0662B017000102AA";
+                    if (cmd.startsWith("21")) {
+                        cluKwpCount[0]++;
+                        return "7CE037F2111AAAAAAAA"; // serviceNotSupported -> 1-strike skip!
+                    }
+                }
+                if ("7E7".equals(hdr[0])) {
+                    ecu7Count[0]++;
+                    return "NO DATA";
+                }
+                return "NO DATA";
+            }
+        };
+
+        ObdUdsDiffProbe probe = new ObdUdsDiffProbe(wideTargets, 0L);
+        java.util.concurrent.atomic.AtomicBoolean cancel = new java.util.concurrent.atomic.AtomicBoolean(false);
+        ObdUdsDiffProbe.OperationResult disc = probe.runDiscoveryAndBaseline(
+                simTransport, "gear=D", null, cancel);
+        eq("v0.10.10 Wider sweep discovers KWP 7E2/2101 and UDS 7C6/22B017 cleanly",
+                Boolean.TRUE, Boolean.valueOf(disc.ok && disc.discoveredDidCount == 2 && disc.snapshotCount == 2));
+        eq("v0.10.10 CLU KWP 0x21 fast-skips after 1 strike on NRC 0x11 (not all 6 LIDs)",
+                Integer.valueOf(1), Integer.valueOf(cluKwpCount[0]));
+        eq("v0.10.10 Silent ECU7 3-strike skip also skips its KWP 0x21 list (3 total queries)",
+                Integer.valueOf(3), Integer.valueOf(ecu7Count[0]));
+        eq("v0.10.10 KWP 7E2/2101 baseline noise check flags uds[3] and preserves clean uds[2]",
+                Boolean.TRUE,
+                Boolean.valueOf(probe.getNoisyByteCoordsCopy().contains("7E2/2101#3")
+                        && !probe.getNoisyByteCoordsCopy().contains("7E2/2101#2")));
+
+        List<ObdUdsDiffProbe.EcuSweepStats> statsList = probe.getSweepStatsCopy();
+        ObdUdsDiffProbe.EcuSweepStats cluStats = statsList.get(1);
+        eq("v0.10.10 CLU sweep stats record KWP 0x11 skip and gated DIDs 22B015(0x22) + 22B016(0x33)",
+                Boolean.TRUE,
+                Boolean.valueOf(cluStats.kwpFastSkipped
+                        && cluStats.kwpSkipNrc == 0x11
+                        && cluStats.gatedDids.contains("22B015(0x22)")
+                        && cluStats.gatedDids.contains("22B016(0x33)")));
+
+        // Capture regen transitions on KWP 7E2/2101 uds[2]
+        kwpRegenVal[0] = 0x11;
+        probe.captureLabeledSnapshot(simTransport, "L1", "gear=D", null, cancel);
+        kwpRegenVal[0] = 0x12;
+        probe.captureLabeledSnapshot(simTransport, "L2", "gear=D", null, cancel);
+        kwpRegenVal[0] = 0x13;
+        probe.captureLabeledSnapshot(simTransport, "L3", "gear=D", null, cancel);
+
+        List<ObdUdsDiffProbe.ByteDiffEntry> cleanDiffs = probe.computeRankedByteDiffs(false);
+        eq("v0.10.10 Top clean candidate is KWP 7E2/2101 uds[2] tracking all 4 values",
+                Boolean.TRUE,
+                Boolean.valueOf(cleanDiffs.size() == 1
+                        && "7E2/2101".equals(cleanDiffs.get(0).didKey)
+                        && cleanDiffs.get(0).byteIndex == 2
+                        && cleanDiffs.get(0).uniqueValueCount == 4));
+
+        String report = probe.buildFullReport("BLE OK", "OK (20Hz)");
+        eq("v0.10.10 Full report renders KWP21 data offset, [KWP21:NRC0x11], gated DIDs, and uds[2] delta",
+                Boolean.TRUE,
+                Boolean.valueOf(report.contains("[KWP21:NRC0x11]")
+                        && report.contains("gated DIDs: 22B015(0x22), 22B016(0x33)")
+                        && report.contains("7E2/2101    KWP21")
+                        && report.contains("data=  4 B")
+                        && report.contains("7E2/2101 uds[2]")
+                        && report.contains("uds[2]:10->11")));
+
+        // 4. Static validation of all 16 default E-GMP wider sweep targets
+        List<ObdUdsDiffProbe.EcuTarget> defaults = ObdUdsDiffProbe.DEFAULT_EGMP_TARGETS;
+        eq("v0.10.10 Default wider sweep catalog contains all 16 E-GMP ECU targets",
+                Integer.valueOf(16), Integer.valueOf(defaults.size()));
+        boolean allTargetsSafeAndUnique = true;
+        int totalDefaultQueries = 0;
+        for (int i = 0; i < defaults.size(); i++) {
+            ObdUdsDiffProbe.EcuTarget t = defaults.get(i);
+            if (t.txCanId < 0x700 || t.txCanId > 0x7FF || t.rxCanId != t.txCanId + 8) {
+                allTargetsSafeAndUnique = false;
+            }
+            if (!Elm327BrakeProtocol.isSafeProbeCommand("ATSH" + t.txHex())
+                    || !Elm327BrakeProtocol.isSafeProbeCommand("ATCRA" + t.rxHex())) {
+                allTargetsSafeAndUnique = false;
+            }
+            java.util.Set<Integer> seenUds = new java.util.HashSet<Integer>();
+            for (int j = 0; j < t.candidateDids.length; j++) {
+                int did = t.candidateDids[j];
+                String cmd = String.format(java.util.Locale.US, "22%04X", Integer.valueOf(did));
+                if (!Elm327BrakeProtocol.isSafeProbeDid(did)
+                        || !Elm327BrakeProtocol.isSafeProbeCommand(cmd)
+                        || !seenUds.add(Integer.valueOf(did))) {
+                    allTargetsSafeAndUnique = false;
+                }
+                totalDefaultQueries++;
+            }
+            java.util.Set<Integer> seenKwp = new java.util.HashSet<Integer>();
+            for (int j = 0; j < t.candidateKwp21Lids.length; j++) {
+                int lid = t.candidateKwp21Lids[j];
+                String cmd = String.format(java.util.Locale.US, "21%02X", Integer.valueOf(lid));
+                if (!Elm327BrakeProtocol.isSafeKwp21Lid(lid)
+                        || !Elm327BrakeProtocol.isSafeProbeCommand(cmd)
+                        || !seenKwp.add(Integer.valueOf(lid))) {
+                    allTargetsSafeAndUnique = false;
+                }
+                totalDefaultQueries++;
+            }
+        }
+        eq("v0.10.10 Every DID/LID in all 16 default targets passes read-only guardrails with zero duplicates",
+                Boolean.TRUE, Boolean.valueOf(allTargetsSafeAndUnique && totalDefaultQueries > 500));
     }
 
     private static void eq(String name, Object expected, Object actual) {

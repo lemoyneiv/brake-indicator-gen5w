@@ -16,28 +16,28 @@ import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Strictly read-only Hyundai/Kia E-GMP OBD-II UDS ({@code 0x22 ReadDataByIdentifier}) snapshot
- * &amp; byte-diff discovery engine for locating live regen level ({@code L0..L3 / i-Pedal / Auto}),
- * paddle switch state, Auto-Hold, Drive Mode, and Smart Cruise Control (SCC) bytes over ELM327 BLE
- * or loopback TCP bridge.
+ * Strictly read-only Hyundai/Kia E-GMP OBD-II UDS ({@code 0x22 ReadDataByIdentifier}) and KWP2000
+ * ({@code 0x21 ReadDataByLocalIdentifier}) snapshot &amp; byte-diff discovery engine for locating
+ * live regen level ({@code L0..L3 / i-Pedal / Auto}), paddle switch state, Auto-Hold, Drive Mode,
+ * and Smart Cruise Control (SCC) bytes over ELM327 BLE or loopback TCP bridge.
  *
  * Workflow:
- *  1. {@link #runDiscoveryAndBaseline}: Sweeps curated E-GMP ECU/DID ranges ({@code 7E2} VCU,
- *     {@code 7C6} CLU, {@code 7D1} IEB, {@code 770} IGMP, {@code 730} ADAS/IMU, {@code 7D0} RDR,
- *     {@code 7C4} MFC, {@code 7E3} MCU, {@code 7E4} BMS) using fast 3-strike skip on unreachable
- *     ECUs, then captures {@code BASELINE_1} and {@code BASELINE_2} back-to-back to auto-tag
- *     free-running/jittery bytes as {@code [NOISY]}.
- *  2. {@link #captureLabeledSnapshot}: Rapidly re-reads ONLY the discovered positive DIDs (~1.5-3s)
+ *  1. {@link #runDiscoveryAndBaseline}: Sweeps curated E-GMP ECU/DID ranges (UDS {@code 0x22}
+ *     first, then KWP {@code 0x21} {@code 0x01..0x7F}) using 3-strike {@code NO DATA} skip on
+ *     unreachable ECUs and 1-strike {@code NRC 0x11/0x12} skip when an ECU does not support
+ *     Service {@code 0x21}, then captures {@code BASELINE_1} and {@code BASELINE_2} back-to-back
+ *     to auto-tag free-running/jittery bytes as {@code [NOISY]}.
+ *  2. {@link #captureLabeledSnapshot}: Rapidly re-reads ONLY the discovered positive DIDs/LIDs
  *     for each user-labeled state ({@code L0}, {@code L1}, {@code L2}, {@code L3}, {@code i-Pedal},
  *     {@code Auto}, {@code Hold OFF}, {@code Hold ON}, {@code DriveMode}, {@code SCC}, etc.) and
  *     ranks clean byte/bit diffs across snapshots.
  *
  * Hard safety invariants:
  *  - Every transmitted command is checked with {@link Elm327BrakeProtocol#isSafeProbeCommand(String)}.
- *  - Never sends write ({@code 2E}), IOControl ({@code 2F}), routine ({@code 31}), session ({@code 10}),
- *    reset ({@code 11}), clear DTC ({@code 14}), security ({@code 27}), or ISO 14229 VIN/ID
- *    ({@code 22F1xx}) requests.
- *  - Pure Java 8 (zero Android dependencies) for deterministic host-JVM unit testing.
+ *  - Never sends write ({@code 2E}, {@code 3B}), IOControl ({@code 2F}, {@code 30}), routine
+ *    ({@code 31}), session ({@code 10}), reset ({@code 11}), clear DTC ({@code 14}), security
+ *    ({@code 27}), or VIN/ID ({@code 0902}, {@code 1A90}, {@code 2180..FF}, {@code 22F1xx}) queries.
+ *  - Pure Java 8 / KitKat-safe (zero Android dependencies) for deterministic host-JVM unit testing.
  */
 public final class ObdUdsDiffProbe {
 
@@ -60,6 +60,7 @@ public final class ObdUdsDiffProbe {
         public final int rxCanId;
         public final int priority;
         public final int[] candidateDids;
+        public final int[] candidateKwp21Lids;
 
         public EcuTarget(
                 String shortName,
@@ -68,12 +69,24 @@ public final class ObdUdsDiffProbe {
                 int rxCanId,
                 int priority,
                 int[] candidateDids) {
+            this(shortName, description, txCanId, rxCanId, priority, candidateDids, new int[0]);
+        }
+
+        public EcuTarget(
+                String shortName,
+                String description,
+                int txCanId,
+                int rxCanId,
+                int priority,
+                int[] candidateDids,
+                int[] candidateKwp21Lids) {
             this.shortName = shortName;
             this.description = description;
             this.txCanId = txCanId;
             this.rxCanId = rxCanId;
             this.priority = priority;
             this.candidateDids = candidateDids == null ? new int[0] : candidateDids.clone();
+            this.candidateKwp21Lids = candidateKwp21Lids == null ? new int[0] : candidateKwp21Lids.clone();
         }
 
         public String txHex() {
@@ -90,10 +103,11 @@ public final class ObdUdsDiffProbe {
         public final int txCanId;
         public final int rxCanId;
         public final int priority;
-        public final int did;
-        public final String key;       // e.g. "7E2/22E004"
-        public final String cmd;       // e.g. "22E004"
-        public final int payloadLen;   // total UDS bytes including 62 XX YY
+        public final int did;          // 16-bit UDS DID (0x22) or 8-bit KWP LID (0x21)
+        public final boolean isKwp21;
+        public final String key;       // e.g. "7E2/22E004" or "7E2/2101"
+        public final String cmd;       // e.g. "22E004" or "2101"
+        public final int payloadLen;   // total bytes including [62 hi lo] or [61 lid]
         public final long discoveryRttMs;
 
         public DiscoveredDid(
@@ -104,37 +118,72 @@ public final class ObdUdsDiffProbe {
                 int did,
                 int payloadLen,
                 long discoveryRttMs) {
+            this(ecuName, txCanId, rxCanId, priority, did, false, payloadLen, discoveryRttMs);
+        }
+
+        public DiscoveredDid(
+                String ecuName,
+                int txCanId,
+                int rxCanId,
+                int priority,
+                int did,
+                boolean isKwp21,
+                int payloadLen,
+                long discoveryRttMs) {
             this.ecuName = ecuName;
             this.txCanId = txCanId;
             this.rxCanId = rxCanId;
             this.priority = priority;
-            this.did = did;
-            this.cmd = String.format(Locale.US, "22%04X", Integer.valueOf(did));
+            this.did = isKwp21 ? (did & 0xFF) : (did & 0xFFFF);
+            this.isKwp21 = isKwp21;
+            this.cmd = isKwp21
+                    ? String.format(Locale.US, "21%02X", Integer.valueOf(this.did))
+                    : String.format(Locale.US, "22%04X", Integer.valueOf(this.did));
             this.key = String.format(Locale.US, "%03X/%s", Integer.valueOf(txCanId), this.cmd);
             this.payloadLen = payloadLen;
             this.discoveryRttMs = discoveryRttMs;
         }
+
+        /** First payload data byte offset: {@code 2} for KWP {@code 0x21}, {@code 3} for UDS {@code 0x22}. */
+        public int dataStartOffset() {
+            return isKwp21 ? 2 : 3;
+        }
     }
 
     public static final class EcuSweepStats {
+        public static final int MAX_RECORDED_GATED_DIDS = 24;
+
         public final String ecuName;
         public final String description;
         public final int txCanId;
         public final int rxCanId;
         public int probedCount;
         public int positiveCount;
+        public int kwpPositiveCount;
         public int negativeNrcCount;
         public int allAaCount;
         public int noDataCount;
         public boolean fastSkipped;
+        public boolean kwpFastSkipped;
+        public int kwpSkipNrc = -1;
         public long totalRttMs;
         public final Map<Integer, Integer> nrcHistogram = new TreeMap<Integer, Integer>();
+        public final List<String> gatedDids = new ArrayList<String>();
+        public int gatedDidsOverflow;
 
         EcuSweepStats(EcuTarget t) {
             this.ecuName = t.shortName;
             this.description = t.description;
             this.txCanId = t.txCanId;
             this.rxCanId = t.rxCanId;
+        }
+
+        void recordGatedDid(String cmd, int nrc) {
+            if (gatedDids.size() < MAX_RECORDED_GATED_DIDS) {
+                gatedDids.add(String.format(Locale.US, "%s(0x%02X)", cmd, Integer.valueOf(nrc & 0xFF)));
+            } else {
+                gatedDidsOverflow++;
+            }
         }
 
         public long avgRttMs() {
@@ -275,7 +324,7 @@ public final class ObdUdsDiffProbe {
     private final Map<String, Integer> customLabelCounts = new LinkedHashMap<String, Integer>();
 
     private volatile boolean busy;
-    private volatile String activeStatusLine = "Idle — shift to D (hold brake or Auto-Hold), then tap Sweep & Baseline.";
+    private volatile String activeStatusLine = "Idle — shift to D (hold brake or Auto-Hold), then tap Wide Sweep & Baseline.";
     private long discoveryWallMs;
     private long discoveryDurationMs;
     private int customSnapSeq;
@@ -293,75 +342,159 @@ public final class ObdUdsDiffProbe {
 
     private static List<EcuTarget> buildDefaultEgmpTargets() {
         List<EcuTarget> list = new ArrayList<EcuTarget>();
-        // 1. VCU (7E2 -> 7EA): Primary owner of regen level, Auto Regen, paddle logic, drive mode
+        // 1. VCU (7E2 -> 7EA): Unswept upper E0xx/E1xx, 02xx, F0xx, D0xx, 10xx + KWP 2101..2110
         list.add(new EcuTarget(
                 "VCU",
-                "Vehicle Control Unit (regen, paddles, drive mode)",
+                "Vehicle Control Unit (unswept E020..E11F, 02xx, F0xx, D0xx, 10xx + KWP21)",
                 0x7E2, 0x7EA, 1,
                 concatRanges(
-                        range(0xE001, 0xE01F),
-                        range(0x0100, 0x010F),
-                        range(0xC001, 0xC00C))));
-        // 2. CLU (7C6 -> 7CE): Instrument Cluster (Lv0..Lv3/MAX/AUTO, AUTO HOLD, SCC icons)
+                        range(0xE020, 0xE05F),
+                        range(0xE100, 0xE11F),
+                        range(0x0200, 0x0214),
+                        range(0xF001, 0xF018),
+                        range(0xD001, 0xD00C),
+                        range(0x1001, 0x100A)),
+                range(0x01, 0x10)));
+        // 2. IBU (7A0 -> 7A8): Integrated Body Control Unit (steering-wheel switches 22B00C, brake sw 22B008)
+        list.add(new EcuTarget(
+                "IBU",
+                "Integrated Body Unit (steering switches B00C, brake sw B008 + KWP21)",
+                0x7A0, 0x7A8, 2,
+                concatRanges(
+                        range(0xB001, 0xB01E),
+                        range(0xC001, 0xC010),
+                        range(0x0100, 0x0107)),
+                range(0x01, 0x06)));
+        // 3. SCU (7E6 -> 7EE): Shift-By-Wire / Shifter Control Unit (confirmed alive on Ioniq 5)
+        list.add(new EcuTarget(
+                "SCU",
+                "Shift-By-Wire Control Unit (gear/paddle/drive-state + KWP21)",
+                0x7E6, 0x7EE, 3,
+                concatRanges(
+                        range(0x0100, 0x0110),
+                        range(0xE001, 0xE010),
+                        range(0xB001, 0xB00F)),
+                range(0x01, 0x06)));
+        // 4. CLU (7C6 -> 7CE): Instrument Cluster (unswept B015..B028, C0xx, F0xx + KWP21; logs gated NRC 0x22)
         list.add(new EcuTarget(
                 "CLU",
-                "Instrument Cluster (regen/Auto-Hold/SCC display)",
-                0x7C6, 0x7CE, 2,
+                "Instrument Cluster (unswept B015..B028, C0xx, F0xx + KWP21)",
+                0x7C6, 0x7CE, 4,
                 concatRanges(
-                        range(0xB001, 0xB014),
-                        range(0x0100, 0x0108))));
-        // 3. IEB (7D1 -> 7D9): Integrated Electronic Brake / ABS / ESC (Auto-Hold, cooperative regen)
+                        range(0xB015, 0xB028),
+                        range(0xC001, 0xC00E),
+                        range(0xF001, 0xF00E)),
+                range(0x01, 0x06)));
+        // 5. IEB (7D1 -> 7D9): ABS / ESC / IEB (keep 220104 Auto-Hold anchor + unswept 010B..011C, 02xx, F0xx)
         list.add(new EcuTarget(
                 "IEB",
-                "ABS / ESC / IEB (Auto-Hold, EPB, regen blending)",
-                0x7D1, 0x7D9, 3,
+                "ABS / ESC / IEB (220104 Auto-Hold anchor + unswept 010B..F00E + KWP21)",
+                0x7D1, 0x7D9, 5,
                 concatRanges(
-                        range(0x0100, 0x010A),
-                        range(0xC101, 0xC10A))));
-        // 4. IGMP (770 -> 778): Central Gateway / Body (22BC06 brake light & neighbors)
-        list.add(new EcuTarget(
-                "IGMP",
-                "ICU / IGMP Gateway (22BC06 brake lamp & body)",
-                0x770, 0x778, 4,
-                new int[] { 0xBC01, 0xBC03, 0xBC04, 0xBC05, 0xBC06, 0xBC07, 0xBC09, 0xBC10 }));
-        // 5. ADAS / IMU (730 -> 738): Longitudinal IMU accel & HD wheel speeds
-        list.add(new EcuTarget(
-                "ADAS",
-                "ADAS / IMU (22F010 longitudinal accel & wheel speed)",
-                0x730, 0x738, 5,
-                concatRanges(
-                        new int[] { 0xF010, 0xF011, 0xF012 },
-                        range(0x0100, 0x0104))));
-        // 6. RDR (7D0 -> 7D8): Front Radar / Smart Cruise Control (fast-skipped if blocked)
+                        new int[] { 0x0104 },
+                        range(0x010B, 0x011C),
+                        range(0x0200, 0x020C),
+                        range(0xF001, 0xF00E)),
+                range(0x01, 0x06)));
+        // 6. RDR (7D0 -> 7D8): Front Radar / SCC (confirmed alive through gateway; unswept B0xx, C0xx, F0xx)
         list.add(new EcuTarget(
                 "RDR",
-                "Front Radar / SCC (fast-skipped if gateway blocks)",
+                "Front Radar / SCC (confirmed alive; unswept B0xx, C0xx, F0xx + KWP21)",
                 0x7D0, 0x7D8, 6,
                 concatRanges(
-                        range(0x0100, 0x0106),
-                        range(0xD001, 0xD006),
-                        new int[] { 0xF010 })));
-        // 7. MFC (7C4 -> 7CC): Front Camera / ADAS (fast-skipped if blocked)
+                        range(0xB001, 0xB00C),
+                        range(0xC001, 0xC00C),
+                        range(0xF001, 0xF00F),
+                        range(0xF011, 0xF015)),
+                range(0x01, 0x04)));
+        // 7. ADAS (730 -> 738): ADAS / IMU (confirmed alive; unswept F001..F00F, F013..F020, 0105..010B)
+        list.add(new EcuTarget(
+                "ADAS",
+                "ADAS / IMU (confirmed alive; unswept F001..F020, 0105..010B + KWP21)",
+                0x730, 0x738, 7,
+                concatRanges(
+                        range(0xF001, 0xF00F),
+                        range(0xF013, 0xF020),
+                        range(0x0105, 0x010B)),
+                range(0x01, 0x04)));
+        // 8. MFC (7C4 -> 7CC): Front Camera / ADAS (confirmed alive; unswept 0107..0114, B0xx, F0xx)
         list.add(new EcuTarget(
                 "MFC",
-                "Front Camera / ADAS (fast-skipped if gateway blocks)",
-                0x7C4, 0x7CC, 7,
+                "Front Camera / ADAS (confirmed alive; unswept 0107..0114, B0xx, F0xx)",
+                0x7C4, 0x7CC, 8,
                 concatRanges(
+                        range(0x0107, 0x0114),
+                        range(0xB001, 0xB00A),
+                        range(0xF001, 0xF008))));
+        // 9. MDPS (7D4 -> 7DC): Motor-Driven Power Steering (confirmed in OBDb; steering/paddles/drive-mode)
+        list.add(new EcuTarget(
+                "MDPS",
+                "Motor-Driven Power Steering (steering/drive-mode candidate)",
+                0x7D4, 0x7DC, 9,
+                concatRanges(
+                        range(0x0100, 0x010B),
+                        range(0xF001, 0xF00A))));
+        // 10. AWD (740 -> 748): AWD / Disconnector Control Unit (OBDb 2201A0..A8 + 0100/E001)
+        list.add(new EcuTarget(
+                "AWD",
+                "AWD Coupling / Disconnector ECU (01A0..01A8, 0100, E001)",
+                0x740, 0x748, 10,
+                concatRanges(
+                        range(0x01A0, 0x01A8),
                         range(0x0100, 0x0106),
-                        range(0xC401, 0xC404),
-                        new int[] { 0xF010 })));
-        // 8. MCU (7E3 -> 7EB): Rear Motor Control Unit (actual motor torque Nm reference)
+                        range(0xE001, 0xE006))));
+        // 11. FMCU (7E1 -> 7E9): Front Motor Control Unit / Secondary Powertrain candidate
         list.add(new EcuTarget(
-                "MCU",
-                "Motor Control Unit (actual motor torque Nm)",
-                0x7E3, 0x7EB, 8,
-                new int[] { 0xE001, 0xE002 }));
-        // 9. BMS (7E4 -> 7EC): HV Battery Management System (HV regen current/power reference)
+                "FMCU",
+                "Front MCU / Secondary Powertrain (E001..E00A, 0100..0105 + KWP21)",
+                0x7E1, 0x7E9, 11,
+                concatRanges(
+                        range(0xE001, 0xE00A),
+                        range(0x0100, 0x0105)),
+                range(0x01, 0x04)));
+        // 12. ECU0 (7E0 -> 7E8): Primary Powertrain / Virtual ECM candidate (fast-skipped if absent)
         list.add(new EcuTarget(
-                "BMS",
-                "HV BMS (220101 pack current/voltage regen proxy)",
-                0x7E4, 0x7EC, 9,
-                new int[] { 0x0101 }));
+                "ECU0",
+                "Powertrain 7E0 Candidate (E001..E008, 0100..0105 + KWP21)",
+                0x7E0, 0x7E8, 12,
+                concatRanges(
+                        range(0xE001, 0xE008),
+                        range(0x0100, 0x0105)),
+                range(0x01, 0x04)));
+        // 13. ECU7 (7E7 -> 7EF): Auxiliary Powertrain 7E7 candidate (fast-skipped if absent)
+        list.add(new EcuTarget(
+                "ECU7",
+                "Powertrain 7E7 Candidate (0100..0105, E001..E006 + KWP21)",
+                0x7E7, 0x7EF, 13,
+                concatRanges(
+                        range(0x0100, 0x0105),
+                        range(0xE001, 0xE006)),
+                range(0x01, 0x04)));
+        // 14. IGMP (770 -> 778): ICU / IGMP Gateway (keep 22BC06 brake lamp anchor + unswept BC11..BC20 + KWP21)
+        list.add(new EcuTarget(
+                "IGMP",
+                "ICU / IGMP Gateway (22BC06 anchor + unswept BC11..BC20 + KWP21)",
+                0x770, 0x778, 14,
+                concatRanges(
+                        new int[] { 0xBC06 },
+                        range(0xBC11, 0xBC20)),
+                range(0x01, 0x04)));
+        // 15. CRDR (7B7 -> 7BF): Corner Radar (fast-skipped if absent/blocked)
+        list.add(new EcuTarget(
+                "CRDR",
+                "Corner Radar (0100..0105, F001..F006)",
+                0x7B7, 0x7BF, 15,
+                concatRanges(
+                        range(0x0100, 0x0105),
+                        range(0xF001, 0xF006))));
+        // 16. PADA (7B1 -> 7B9): Parking ADAS / Surround Controller (fast-skipped if absent/blocked)
+        list.add(new EcuTarget(
+                "PADA",
+                "Parking ADAS Controller (0100..0105, F001..F006)",
+                0x7B1, 0x7B9, 16,
+                concatRanges(
+                        range(0x0100, 0x0105),
+                        range(0xF001, 0xF006))));
         return Collections.unmodifiableList(list);
     }
 
@@ -430,6 +563,10 @@ public final class ObdUdsDiffProbe {
         return new LinkedHashSet<String>(noisyByteCoords);
     }
 
+    public synchronized List<EcuSweepStats> getSweepStatsCopy() {
+        return new ArrayList<EcuSweepStats>(sweepStats);
+    }
+
     public synchronized void clear() {
         sweepStats.clear();
         discoveredDids.clear();
@@ -440,12 +577,13 @@ public final class ObdUdsDiffProbe {
         discoveryWallMs = 0L;
         discoveryDurationMs = 0L;
         customSnapSeq = 0;
-        activeStatusLine = "Cleared — shift to D (hold brake or Auto-Hold), then tap Sweep & Baseline.";
+        activeStatusLine = "Cleared — shift to D (hold brake or Auto-Hold), then tap Wide Sweep & Baseline.";
     }
 
     /**
-     * Stage 1: Sweeps all configured E-GMP ECUs for positive UDS {@code 0x22} DIDs, then captures
-     * {@code BASELINE_1} and {@code BASELINE_2} back-to-back to auto-detect noisy/jittery bytes.
+     * Stage 1: Sweeps all configured E-GMP ECUs for positive UDS {@code 0x22} DIDs and KWP
+     * {@code 0x21} LIDs ({@code 0x01..0x7F}), then captures {@code BASELINE_1} and
+     * {@code BASELINE_2} back-to-back to auto-detect noisy/jittery bytes.
      */
     public OperationResult runDiscoveryAndBaseline(
             Transport transport,
@@ -459,11 +597,12 @@ public final class ObdUdsDiffProbe {
         busy = true;
         long startWall = System.currentTimeMillis();
         long startNano = System.nanoTime();
-        int totalCandidateDids = 0;
+        int totalCandidateQueries = 0;
         for (int i = 0; i < targets.size(); i++) {
-            totalCandidateDids += targets.get(i).candidateDids.length;
+            EcuTarget t = targets.get(i);
+            totalCandidateQueries += t.candidateDids.length + t.candidateKwp21Lids.length;
         }
-        int completedDids = 0;
+        int completedQueries = 0;
 
         List<EcuSweepStats> newStats = new ArrayList<EcuSweepStats>();
         List<DiscoveredDid> foundDids = new ArrayList<DiscoveredDid>();
@@ -486,6 +625,7 @@ public final class ObdUdsDiffProbe {
                 sendValidated(transport, txCmd, HEADER_CMD_TIMEOUT_MS);
                 sendValidated(transport, rxCmd, HEADER_CMD_TIMEOUT_MS);
 
+                // Phase 1a: UDS 0x22 ReadDataByIdentifier sweep
                 int consecutiveNoData = 0;
                 for (int dIdx = 0; dIdx < target.candidateDids.length; dIdx++) {
                     if (isCancelled(cancelFlag)) {
@@ -493,7 +633,7 @@ public final class ObdUdsDiffProbe {
                         return new OperationResult(false, true, foundDids.size(), 0, 0, activeStatusLine);
                     }
                     int did = target.candidateDids[dIdx];
-                    completedDids++;
+                    completedQueries++;
                     if (!Elm327BrakeProtocol.isSafeProbeDid(did)) {
                         continue;
                     }
@@ -504,11 +644,11 @@ public final class ObdUdsDiffProbe {
                             target.shortName,
                             target.txHex(),
                             didCmd,
-                            Integer.valueOf(completedDids),
-                            Integer.valueOf(totalCandidateDids),
+                            Integer.valueOf(completedQueries),
+                            Integer.valueOf(totalCandidateQueries),
                             Integer.valueOf(foundDids.size()));
                     activeStatusLine = status;
-                    notifyProgress(progress, completedDids, totalCandidateDids + 2, status);
+                    notifyProgress(progress, completedQueries, totalCandidateQueries + 2, status);
 
                     long qStart = System.nanoTime();
                     String raw = sendValidated(transport, didCmd, DISCOVERY_CMD_TIMEOUT_MS);
@@ -527,6 +667,7 @@ public final class ObdUdsDiffProbe {
                                 target.rxCanId,
                                 target.priority,
                                 did,
+                                false,
                                 res.payload.length,
                                 rttMs));
                     } else if (res.kind == Elm327BrakeProtocol.Uds22Result.Kind.NEGATIVE_NRC) {
@@ -536,6 +677,9 @@ public final class ObdUdsDiffProbe {
                         stats.nrcHistogram.put(
                                 Integer.valueOf(res.nrc),
                                 Integer.valueOf(prev == null ? 1 : prev.intValue() + 1));
+                        if (res.nrc != 0x31 && res.nrc != 0x11 && res.nrc != 0x12) {
+                            stats.recordGatedDid(didCmd, res.nrc);
+                        }
                     } else if (res.kind == Elm327BrakeProtocol.Uds22Result.Kind.ALL_AA_PADDING) {
                         stats.allAaCount++;
                         consecutiveNoData = 0;
@@ -547,9 +691,91 @@ public final class ObdUdsDiffProbe {
                                 && stats.allAaCount == 0
                                 && consecutiveNoData >= FAST_SKIP_CONSECUTIVE_NO_DATA) {
                             stats.fastSkipped = true;
-                            int skipped = target.candidateDids.length - 1 - dIdx;
-                            completedDids += Math.max(0, skipped);
+                            int skippedUds = target.candidateDids.length - 1 - dIdx;
+                            completedQueries += Math.max(0, skippedUds) + target.candidateKwp21Lids.length;
                             break;
+                        }
+                    }
+                }
+
+                // Phase 1b: KWP2000 0x21 ReadDataByLocalIdentifier sweep (skipped if ECU absent)
+                if (!stats.fastSkipped && target.candidateKwp21Lids.length > 0) {
+                    int kwpConsecutiveNoData = 0;
+                    for (int kIdx = 0; kIdx < target.candidateKwp21Lids.length; kIdx++) {
+                        if (isCancelled(cancelFlag)) {
+                            activeStatusLine = "Sweep cancelled by user.";
+                            return new OperationResult(false, true, foundDids.size(), 0, 0, activeStatusLine);
+                        }
+                        int lid = target.candidateKwp21Lids[kIdx];
+                        completedQueries++;
+                        if (!Elm327BrakeProtocol.isSafeKwp21Lid(lid)) {
+                            continue;
+                        }
+                        String kwpCmd = String.format(Locale.US, "21%02X", Integer.valueOf(lid));
+                        String status = String.format(
+                                Locale.US,
+                                "Sweeping %s (%s) %s  [%d/%d · found %d DIDs]",
+                                target.shortName,
+                                target.txHex(),
+                                kwpCmd,
+                                Integer.valueOf(completedQueries),
+                                Integer.valueOf(totalCandidateQueries),
+                                Integer.valueOf(foundDids.size()));
+                        activeStatusLine = status;
+                        notifyProgress(progress, completedQueries, totalCandidateQueries + 2, status);
+
+                        long qStart = System.nanoTime();
+                        String raw = sendValidated(transport, kwpCmd, DISCOVERY_CMD_TIMEOUT_MS);
+                        long rttMs = Math.max(0L, (System.nanoTime() - qStart) / 1_000_000L);
+                        stats.probedCount++;
+                        stats.totalRttMs += rttMs;
+
+                        Elm327BrakeProtocol.Uds22Result res =
+                                Elm327BrakeProtocol.decodeKwp21Response(raw, target.rxCanId, lid);
+                        if (res.kind == Elm327BrakeProtocol.Uds22Result.Kind.POSITIVE && res.payload != null) {
+                            stats.positiveCount++;
+                            stats.kwpPositiveCount++;
+                            kwpConsecutiveNoData = 0;
+                            foundDids.add(new DiscoveredDid(
+                                    target.shortName,
+                                    target.txCanId,
+                                    target.rxCanId,
+                                    target.priority,
+                                    lid,
+                                    true,
+                                    res.payload.length,
+                                    rttMs));
+                        } else if (res.kind == Elm327BrakeProtocol.Uds22Result.Kind.NEGATIVE_NRC) {
+                            stats.negativeNrcCount++;
+                            kwpConsecutiveNoData = 0;
+                            Integer prev = stats.nrcHistogram.get(Integer.valueOf(res.nrc));
+                            stats.nrcHistogram.put(
+                                    Integer.valueOf(res.nrc),
+                                    Integer.valueOf(prev == null ? 1 : prev.intValue() + 1));
+                            if ((res.nrc == 0x11 || res.nrc == 0x12) && stats.kwpPositiveCount == 0) {
+                                // 1-strike fast-skip: ECU explicitly reported Service 0x21 unsupported
+                                stats.kwpFastSkipped = true;
+                                stats.kwpSkipNrc = res.nrc;
+                                int skippedKwp = target.candidateKwp21Lids.length - 1 - kIdx;
+                                completedQueries += Math.max(0, skippedKwp);
+                                break;
+                            }
+                            if (res.nrc != 0x31 && res.nrc != 0x11 && res.nrc != 0x12) {
+                                stats.recordGatedDid(kwpCmd, res.nrc);
+                            }
+                        } else if (res.kind == Elm327BrakeProtocol.Uds22Result.Kind.ALL_AA_PADDING) {
+                            stats.allAaCount++;
+                            kwpConsecutiveNoData = 0;
+                        } else {
+                            stats.noDataCount++;
+                            kwpConsecutiveNoData++;
+                            if (stats.kwpPositiveCount == 0
+                                    && kwpConsecutiveNoData >= FAST_SKIP_CONSECUTIVE_NO_DATA) {
+                                stats.kwpFastSkipped = true;
+                                int skippedKwp = target.candidateKwp21Lids.length - 1 - kIdx;
+                                completedQueries += Math.max(0, skippedKwp);
+                                break;
+                            }
                         }
                     }
                 }
@@ -572,7 +798,7 @@ public final class ObdUdsDiffProbe {
 
             // Capture BASELINE_1 and BASELINE_2 back-to-back to auto-detect noisy bytes
             activeStatusLine = "Capturing BASELINE_1 (" + foundDids.size() + " DIDs)...";
-            notifyProgress(progress, totalCandidateDids + 1, totalCandidateDids + 2, activeStatusLine);
+            notifyProgress(progress, totalCandidateQueries + 1, totalCandidateQueries + 2, activeStatusLine);
             Snapshot base1 = readDiscoveredSnapshot(
                     transport, foundDids, 1, "BASELINE_1", true, vehicleContext, cancelFlag);
             if (isCancelled(cancelFlag) || base1 == null) {
@@ -589,7 +815,7 @@ public final class ObdUdsDiffProbe {
             }
 
             activeStatusLine = "Capturing BASELINE_2 (noise filter)...";
-            notifyProgress(progress, totalCandidateDids + 2, totalCandidateDids + 2, activeStatusLine);
+            notifyProgress(progress, totalCandidateQueries + 2, totalCandidateQueries + 2, activeStatusLine);
             Snapshot base2 = readDiscoveredSnapshot(
                     transport, foundDids, 2, "BASELINE_2", true, vehicleContext, cancelFlag);
             if (isCancelled(cancelFlag) || base2 == null) {
@@ -637,7 +863,7 @@ public final class ObdUdsDiffProbe {
     }
 
     /**
-     * Stage 2: Rapidly queries ONLY the discovered positive DIDs (~1.5-3s) and stores a labeled
+     * Stage 2: Rapidly queries ONLY the discovered positive DIDs/LIDs and stores a labeled
      * snapshot (e.g. {@code L0}, {@code L1}, {@code L2}, {@code L3}, {@code i-Pedal}, {@code Auto},
      * {@code Hold ON}, {@code Hold OFF}, {@code SCC}).
      */
@@ -657,7 +883,7 @@ public final class ObdUdsDiffProbe {
         synchronized (this) {
             if (discoveredDids.isEmpty()) {
                 return new OperationResult(false, false, 0, 0, 0,
-                        "Run '1. Sweep & Baseline' first while connected to OBD.");
+                        "Run '1. Wide Sweep & Baseline' first while connected to OBD.");
             }
             dids = new ArrayList<DiscoveredDid>(discoveredDids);
             nextSeq = snapshots.size() + 1;
@@ -727,7 +953,7 @@ public final class ObdUdsDiffProbe {
         Map<String, byte[]> payloads = new LinkedHashMap<String, byte[]>();
 
         // Slightly more generous per-frame wait during snapshot reads so large multi-frame DIDs
-        // (e.g. 7E3 22E001 = 203 B, 7E4 220101 = 62 B, 7D1 220104 = 48 B) never truncate.
+        // (e.g. 7D1 220104 = 48 B) never truncate.
         sendValidated(transport, "ATST28", HEADER_CMD_TIMEOUT_MS);
 
         int currentTx = -1;
@@ -746,8 +972,9 @@ public final class ObdUdsDiffProbe {
                 currentTx = dd.txCanId;
             }
             String raw = sendValidated(transport, dd.cmd, SNAPSHOT_CMD_TIMEOUT_MS);
-            Elm327BrakeProtocol.Uds22Result res =
-                    Elm327BrakeProtocol.decodeUds22Response(raw, dd.rxCanId, dd.did);
+            Elm327BrakeProtocol.Uds22Result res = dd.isKwp21
+                    ? Elm327BrakeProtocol.decodeKwp21Response(raw, dd.rxCanId, dd.did)
+                    : Elm327BrakeProtocol.decodeUds22Response(raw, dd.rxCanId, dd.did);
             if (res.kind == Elm327BrakeProtocol.Uds22Result.Kind.POSITIVE && res.payload != null) {
                 payloads.put(dd.key, res.payload);
             }
@@ -768,8 +995,9 @@ public final class ObdUdsDiffProbe {
             byte[] b = base2.payloads.get(key);
             if (a == null || b == null) continue;
             int minLen = Math.min(a.length, b.length);
-            // Data bytes start at UDS index 3 (after 62 didHi didLo)
-            for (int idx = 3; idx < minLen; idx++) {
+            // UDS 0x62 data starts at index 3 (after 62 didHi didLo); KWP 0x61 starts at index 2 (after 61 lid)
+            int startIdx = (a.length > 0 && (a[0] & 0xFF) == 0x61) ? 2 : 3;
+            for (int idx = startIdx; idx < minLen; idx++) {
                 if ((a[idx] & 0xFF) != (b[idx] & 0xFF)) {
                     noisy.add(coordKey(key, idx));
                 }
@@ -831,7 +1059,7 @@ public final class ObdUdsDiffProbe {
                     maxLen = p.length;
                 }
             }
-            for (int bIdx = 3; bIdx < maxLen; bIdx++) {
+            for (int bIdx = dd.dataStartOffset(); bIdx < maxLen; bIdx++) {
                 boolean isNoisy = noisyByteCoords.contains(coordKey(dd.key, bIdx));
                 if (isNoisy != includeNoisy) {
                     continue;
@@ -891,16 +1119,17 @@ public final class ObdUdsDiffProbe {
     }
 
     /**
-     * Compact live view rendered inside the Gen5W head-unit UDS Probe panel.
+     * Compact live view rendered inside the Gen5W head-unit UDS/KWP Probe panel.
      */
     public synchronized String buildCompactScreenSummary() {
         StringBuilder sb = new StringBuilder(2048);
         if (discoveredDids.isEmpty()) {
-            sb.append("HOW TO RUN (60 seconds, 100% read-only UDS 0x22):\n");
+            sb.append("HOW TO RUN (~90s wider sweep, 100% read-only UDS 0x22 + KWP 0x21):\n");
             sb.append("  1. Vehicle READY, shift to D (hold brake or Auto-Hold).\n");
-            sb.append("  2. Tap [1. Sweep & Baseline] (~12s) to discover answering E-GMP DIDs\n");
-            sb.append("     across VCU (7E2), CLU (7C6), IEB (7D1), IGMP (770), ADAS (730),\n");
-            sb.append("     RDR (7D0), MFC (7C4), MCU (7E3), and BMS (7E4).\n");
+            sb.append("  2. Tap [1. Wide Sweep & Baseline] to probe 16 E-GMP ECUs:\n");
+            sb.append("     VCU(7E2), IBU(7A0), SCU(7E6), CLU(7C6), IEB(7D1), RDR(7D0),\n");
+            sb.append("     ADAS(730), MFC(7C4), MDPS(7D4), AWD(740), FMCU(7E1), 7E0/7E7,\n");
+            sb.append("     IGMP(770), CRDR(7B7), PADA(7B1) + KWP 2101..2110.\n");
             sb.append("  3. Click paddles to each regen state and tap the matching button:\n");
             sb.append("     [L0] -> [L1] -> [L2] -> [L3] -> [i-Pedal] -> [Auto]\n");
             sb.append("  4. Optional: toggle Auto-Hold ([Hold OFF] / [Hold ON]), [DriveMode],\n");
@@ -924,21 +1153,34 @@ public final class ObdUdsDiffProbe {
 
         sb.append(String.format(
                 Locale.US,
-                "DISCOVERED: %d positive DIDs across %d ECUs (%.1fs) | Noise-filtered: %d bytes | Snapshots: %d\n",
+                "DISCOVERED: %d positive DIDs/LIDs across %d ECUs (%.1fs) | Noise-filtered: %d bytes | Snapshots: %d\n",
                 Integer.valueOf(discoveredDids.size()),
                 Integer.valueOf(countAnsweringEcus(sweepStats)),
                 Float.valueOf(discoveryDurationMs / 1000.0f),
                 Integer.valueOf(noisyByteCoords.size()),
                 Integer.valueOf(snapshots.size())));
 
-        // Per-ECU one-liner
+        // Per-ECU one-liner (answering ECUs listed explicitly, silent/0-pos summarized)
         sb.append("ECUs: ");
         boolean firstEcu = true;
+        int silentEcus = 0;
         for (int i = 0; i < sweepStats.size(); i++) {
             EcuSweepStats st = sweepStats.get(i);
+            if (st.positiveCount > 0 || !st.gatedDids.isEmpty()) {
+                if (!firstEcu) sb.append(" · ");
+                firstEcu = false;
+                sb.append(st.ecuName).append('(').append(st.positiveCount);
+                if (!st.gatedDids.isEmpty()) {
+                    sb.append("+g").append(st.gatedDids.size() + st.gatedDidsOverflow);
+                }
+                sb.append(')');
+            } else {
+                silentEcus++;
+            }
+        }
+        if (silentEcus > 0) {
             if (!firstEcu) sb.append(" · ");
-            firstEcu = false;
-            sb.append(st.ecuName).append('(').append(st.positiveCount).append(')');
+            sb.append(silentEcus).append(" ECUs 0-pos");
         }
         sb.append('\n');
 
@@ -947,7 +1189,7 @@ public final class ObdUdsDiffProbe {
 
         if (getLabeledSnapshotCount() == 0) {
             sb.append("\nBaseline ready! Now click regen paddles and tap [L0], [L1], [L2], [L3], [i-Pedal], [Auto]...\n");
-            sb.append("\nAnswering DIDs:\n");
+            sb.append("\nAnswering DIDs/LIDs:\n");
             for (int i = 0; i < discoveredDids.size(); i++) {
                 DiscoveredDid dd = discoveredDids.get(i);
                 sb.append(String.format(Locale.US, "  %-4s %-10s  %3d B  (%d ms)\n",
@@ -1002,7 +1244,7 @@ public final class ObdUdsDiffProbe {
         SimpleDateFormat fmtFull = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US);
         SimpleDateFormat fmtTime = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
 
-        sb.append("=== E-GMP Read-Only OBD-II UDS (0x22) Regen / Auto-Hold / SCC Diff Probe ===\n");
+        sb.append("=== E-GMP Read-Only OBD-II UDS/KWP (0x22/0x21) Regen / Auto-Hold / SCC Diff Probe ===\n");
         sb.append("Generated       : ").append(fmtFull.format(new Date())).append('\n');
         if (discoveryWallMs > 0L) {
             sb.append("Discovery At    : ").append(fmtFull.format(new Date(discoveryWallMs)))
@@ -1016,14 +1258,14 @@ public final class ObdUdsDiffProbe {
           .append(" (").append(getLabeledSnapshotCount()).append(" labeled + ")
           .append(snapshots.size() - getLabeledSnapshotCount()).append(" baseline)\n");
         sb.append("Baseline Noisy  : ").append(noisyByteCoords.size()).append(" byte offsets auto-flagged\n");
-        sb.append("Byte Indexing   : uds[0..2] = 62 <didHi> <didLo>, payload data starts at uds[3]\n");
+        sb.append("Byte Indexing   : UDS 22XXXX data starts at uds[3] (after 62 hi lo); KWP 21XX data starts at uds[2] (after 61 lid)\n");
 
-        sb.append("\n--- 1. Per-ECU Read-Only UDS Sweep Summary ---\n");
+        sb.append("\n--- 1. Per-ECU Read-Only UDS/KWP Sweep Summary ---\n");
         for (int i = 0; i < sweepStats.size(); i++) {
             EcuSweepStats st = sweepStats.get(i);
             sb.append(String.format(
                     Locale.US,
-                    "  %-4s %03X->%03X  probed=%-2d  pos=%-2d  nrc=%-2d  allAA=%-2d  noData=%-2d  avgRtt=%dms%s",
+                    "  %-4s %03X->%03X  probed=%-3d  pos=%-2d  nrc=%-3d  allAA=%-2d  noData=%-2d  avgRtt=%dms%s",
                     st.ecuName,
                     Integer.valueOf(st.txCanId),
                     Integer.valueOf(st.rxCanId),
@@ -1034,6 +1276,13 @@ public final class ObdUdsDiffProbe {
                     Integer.valueOf(st.noDataCount),
                     Long.valueOf(st.avgRttMs()),
                     st.fastSkipped ? "  [FAST-SKIPPED]" : ""));
+            if (st.kwpFastSkipped) {
+                if (st.kwpSkipNrc >= 0) {
+                    sb.append(String.format(Locale.US, "  [KWP21:NRC0x%02X]", Integer.valueOf(st.kwpSkipNrc)));
+                } else {
+                    sb.append("  [KWP21:SKIP]");
+                }
+            }
             if (!st.nrcHistogram.isEmpty()) {
                 sb.append("  NRCs={");
                 boolean first = true;
@@ -1045,19 +1294,31 @@ public final class ObdUdsDiffProbe {
                 sb.append('}');
             }
             sb.append("  (").append(st.description).append(")\n");
+            if (!st.gatedDids.isEmpty()) {
+                sb.append("         gated DIDs: ");
+                for (int g = 0; g < st.gatedDids.size(); g++) {
+                    if (g > 0) sb.append(", ");
+                    sb.append(st.gatedDids.get(g));
+                }
+                if (st.gatedDidsOverflow > 0) {
+                    sb.append(" (+").append(st.gatedDidsOverflow).append(" more)");
+                }
+                sb.append('\n');
+            }
         }
 
-        sb.append("\n--- 2. Discovered Positive DIDs (").append(discoveredDids.size()).append(") ---\n");
+        sb.append("\n--- 2. Discovered Positive DIDs/LIDs (").append(discoveredDids.size()).append(") ---\n");
         for (int i = 0; i < discoveredDids.size(); i++) {
             DiscoveredDid dd = discoveredDids.get(i);
             sb.append(String.format(
                     Locale.US,
-                    "  %-4s %-10s  rx=%03X  len=%3d B (data=%3d B)  discoveryRtt=%dms\n",
+                    "  %-4s %-10s  %-5s  rx=%03X  len=%3d B (data=%3d B)  discoveryRtt=%dms\n",
                     dd.ecuName,
                     dd.key,
+                    dd.isKwp21 ? "KWP21" : "UDS22",
                     Integer.valueOf(dd.rxCanId),
                     Integer.valueOf(dd.payloadLen),
-                    Integer.valueOf(Math.max(0, dd.payloadLen - 3)),
+                    Integer.valueOf(Math.max(0, dd.payloadLen - dd.dataStartOffset())),
                     Long.valueOf(dd.discoveryRttMs)));
         }
 
@@ -1121,7 +1382,7 @@ public final class ObdUdsDiffProbe {
                 if (pa == null || pb == null) continue;
                 int minLen = Math.min(pa.length, pb.length);
                 StringBuilder didLine = new StringBuilder();
-                for (int b = 3; b < minLen; b++) {
+                for (int b = dd.dataStartOffset(); b < minLen; b++) {
                     int va = pa[b] & 0xFF;
                     int vb = pb[b] & 0xFF;
                     if (va != vb && !noisyByteCoords.contains(coordKey(dd.key, b))) {

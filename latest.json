@@ -1,10 +1,10 @@
 {
   "format": 1,
-  "model_version": "2026.12.12.1",
-  "model_seq": 2026121201,
+  "model_version": "2026.12.30.1",
+  "model_seq": 2026123001,
   "min_host_api": 1,
   "max_host_api": 1,
-  "jar_path": "models/brake-model-2026.12.12.1.jar",
-  "jar_sha256": "c8452625924f9933e8341b69afdb79ef33876fea62f54a82e46f74d737b4abb2",
-  "jar_size": 38802
+  "jar_path": "models/brake-model-2026.12.30.1.jar",
+  "jar_sha256": "d40ef80a55492ec4ab87b23a29de7c65a499fae52080795f8365b044f242a9c1",
+  "jar_size": 39433
 }

@@ -1701,7 +1701,7 @@ public final class TlsHttpClient {
             }
         }
         if (!hasUa) {
-            sb.append("User-Agent: brake-indicator-gen5w/0.10.10\r\n");
+            sb.append("User-Agent: brake-indicator-gen5w/0.11.0\r\n");
         }
         if (bodyLen > 0 || "PUT".equalsIgnoreCase(method) || "POST".equalsIgnoreCase(method)) {
             sb.append("Content-Length: ").append(bodyLen).append("\r\n");

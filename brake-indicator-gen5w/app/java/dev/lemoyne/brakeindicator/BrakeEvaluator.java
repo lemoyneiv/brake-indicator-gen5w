@@ -34,8 +34,8 @@ import java.util.Map;
  */
 public final class BrakeEvaluator implements BrakeModel {
 
-    public static final String BUILTIN_MODEL_VERSION = "2026.12.12.1";
-    public static final long BUILTIN_MODEL_SEQ = 2026121201L;
+    public static final String BUILTIN_MODEL_VERSION = "2026.12.30.1";
+    public static final long BUILTIN_MODEL_SEQ = 2026123001L;
 
     public static final int REGEN_LEVEL_UNKNOWN = -1;
     public static final int REGEN_LEVEL_0       = 0;
@@ -684,9 +684,26 @@ public final class BrakeEvaluator implements BrakeModel {
         //    brake switch (`22BC06` 37/41/45) closes at ~0.30 bar on 20 Hz Hubs (~0.20 bar on 650 ms Hubs).
         boolean fastPollHub = smoothedPollIntervalMs < 350.0f;
         boolean rollingBrakeBrush = in.speedKmh != null
-                && in.speedKmh >= 2.0f
+                && in.speedKmh >= (fastPollHub ? 5.0f : 2.0f)
                 && smoothedDecelMps2 >= (fastPollHub ? 0.20f : 0.25f)
                 && (in.accelPedal == null || in.accelPedal < 1.0f);
+        boolean lowSpeedCreepMild = fastPollHub
+                && !Boolean.TRUE.equals(in.gearPark)
+                && Boolean.TRUE.equals(in.moving)
+                && in.speedKmh != null
+                && in.speedKmh >= 1.5f
+                && in.speedKmh < 5.0f
+                && smoothedDecelMps2 >= 0.20f
+                && smoothedDecelMps2 < 0.90f
+                && (in.accelPedal == null || in.accelPedal < 0.8f);
+        boolean lowSpeedCreepAccel = fastPollHub
+                && !Boolean.TRUE.equals(in.gearPark)
+                && Boolean.TRUE.equals(in.moving)
+                && in.speedKmh != null
+                && in.speedKmh >= 1.5f
+                && in.speedKmh < 5.0f
+                && smoothedDecelMps2 <= -0.10f
+                && (in.accelPedal == null || in.accelPedal < 0.8f);
         boolean cooperativeIebBlend = fastPollHub
                 && !decelLatched
                 && !autoRegenActive
@@ -703,7 +720,7 @@ public final class BrakeEvaluator implements BrakeModel {
                 && in.speedKmh != null
                 && in.speedKmh >= 1.5f
                 && in.speedKmh < 5.0f
-                && smoothedDecelMps2 <= -0.15f
+                && smoothedDecelMps2 <= -0.10f
                 && (in.accelPedal == null || in.accelPedal < 0.8f);
         boolean stationaryFootHold = fastPollHub
                 && !Boolean.TRUE.equals(in.gearPark)
@@ -715,13 +732,15 @@ public final class BrakeEvaluator implements BrakeModel {
         boolean gentleDriveFootHold = fastPollHub
                 && !Boolean.TRUE.equals(in.gearPark)
                 && in.speedKmh != null
-                && in.speedKmh < 2.0f
+                && in.speedKmh < 1.5f
                 && (in.speedKmh < 0.3f || smoothedDecelMps2 >= -0.05f)
                 && (in.accelPedal == null || in.accelPedal < 0.8f)
                 && ((in.speedKmh >= 0.3f && smoothedDecelMps2 >= 0.35f)
                         || (pressureLatched && pressureLatchPeakBar > 0.0f && pressureLatchPeakBar <= 1.55f));
         float prsrOnset;
-        if (cooperativeIebBlend) {
+        if (lowSpeedCreepMild) {
+            prsrOnset = config.pressureThreshold * 1.65f;
+        } else if (cooperativeIebBlend) {
             prsrOnset = config.pressureThreshold * 0.50f;
         } else if (rollingBrakeBrush) {
             prsrOnset = config.pressureThreshold * (fastPollHub ? 0.65f : 0.50f);
@@ -733,6 +752,10 @@ public final class BrakeEvaluator implements BrakeModel {
         float prsrRelease;
         if (postStopCreepBleed) {
             prsrRelease = config.pressureThreshold * 1.65f;
+        } else if (lowSpeedCreepMild) {
+            prsrRelease = config.pressureThreshold * 1.55f;
+        } else if (lowSpeedCreepAccel) {
+            prsrRelease = config.pressureThreshold * 0.95f;
         } else if (rollingBrakeBrush || gentleDriveFootHold) {
             prsrRelease = config.pressureThreshold * (fastPollHub ? 0.45f : 0.38f);
         } else {
@@ -819,7 +842,8 @@ public final class BrakeEvaluator implements BrakeModel {
             autoLightThrottleSinceMs = -1L;
         }
         if (sccActive) {
-            onsetThresh = BASE_ONSET_SCC_MPS2 * threshScale;
+            boolean lowMidScc = fastPollHub && in.speedKmh != null && in.speedKmh < 55.0f;
+            onsetThresh = (lowMidScc ? 0.44f : BASE_ONSET_SCC_MPS2) * threshScale;
             releaseThresh = BASE_RELEASE_SCC_MPS2 * threshScale;
         } else if (autoRegenActive && inferredRegenLevel != REGEN_LEVEL_IPEDAL) {
             float spdVal = in.speedKmh != null ? in.speedKmh.floatValue() : 0.0f;
@@ -877,7 +901,10 @@ public final class BrakeEvaluator implements BrakeModel {
                     && in.speedKmh >= 42.0f
                     && in.accelPedal != null
                     && in.accelPedal > l3OnsetPedalPct(in.speedKmh);
-            onsetThresh = ((aboveIpedalOnset || aboveL3Onset) ? BASE_ONSET_STANDARD_MPS2 : BASE_ONSET_HIGH_REGEN_MPS2) * threshScale;
+            boolean fixedL2FastHub = inferredRegenLevel == REGEN_LEVEL_2 && !autoRegenActive && fastPollHub;
+            onsetThresh = ((aboveIpedalOnset || aboveL3Onset)
+                    ? BASE_ONSET_STANDARD_MPS2
+                    : (fixedL2FastHub ? 1.10f : BASE_ONSET_HIGH_REGEN_MPS2)) * threshScale;
             if (inferredRegenLevel != REGEN_LEVEL_IPEDAL
                     && smoothedPollIntervalMs < 350.0f
                     && in.speedKmh != null
@@ -887,8 +914,8 @@ public final class BrakeEvaluator implements BrakeModel {
             } else if (zeroPedalAboveLiftMin) {
                 boolean settledL2Taper = inferredRegenLevel == REGEN_LEVEL_2
                         && smoothedPollIntervalMs < 350.0f
-                        && ((in.speedKmh != null && in.speedKmh >= 70.0f)
-                                || (zeroPedalLiftStartMs > 0L && (effPollMs - zeroPedalLiftStartMs) >= 1500L));
+                        && ((in.speedKmh != null && in.speedKmh >= 35.0f)
+                                || (zeroPedalLiftStartMs > 0L && (effPollMs - zeroPedalLiftStartMs) >= 1000L));
                 releaseThresh = (settledL2Taper ? REGEN_L1_L2_MPS2 : ZERO_PEDAL_HIGH_REGEN_RELEASE_MPS2) * threshScale;
             } else if (inferredRegenLevel == REGEN_LEVEL_IPEDAL) {
                 boolean lowSpdFeatherCrawl = smoothedPollIntervalMs < 350.0f
@@ -1016,7 +1043,7 @@ public final class BrakeEvaluator implements BrakeModel {
             zeroPedalLiftInitDecelMps2 = hasDecelSample ? smoothedDecelMps2 : 0.0f;
         }
         boolean liftoffAnticipation = false;
-        if (!autoRegenActive && zeroPedalAboveLiftMin && inferredRegenLevel >= REGEN_LEVEL_2) {
+        if (!autoRegenActive && zeroPedalAboveLiftMin && inferredRegenLevel >= (fastPollHub ? REGEN_LEVEL_3 : REGEN_LEVEL_2)) {
             long liftElapsedMs = effPollMs - zeroPedalLiftStartMs;
             boolean coarsePollHub = smoothedPollIntervalMs >= 350.0f;
             boolean confirmedForwardLowSpdIpedal = confirmedForwardDrive
@@ -1290,7 +1317,7 @@ public final class BrakeEvaluator implements BrakeModel {
                 if ((hadDriveMotionSincePark
                                 || (lastFootBrakeMs > 0L && (effPollMs - lastFootBrakeMs) <= 10000L))
                         && (in.accelPedal == null || in.accelPedal < STANDSTILL_IPEDAL_LATCH_ACCEL)
-                        && statMs >= (sccActive ? 2000L : 2400L)) {
+                        && statMs >= (sccActive ? 800L : 2400L)) {
                     electronicStandstillConfirmed = true;
                     if (!sccActive && inferredRegenLevel != REGEN_LEVEL_IPEDAL) {
                         autoHoldConfirmedOn = true;
@@ -1317,7 +1344,7 @@ public final class BrakeEvaluator implements BrakeModel {
             lastBrakingNearStopMs = 0L;
         } else if (in.speedKmh != null && in.speedKmh <= 14.0f && activeModelBraking) {
             lastBrakingNearStopMs = in.nowMs;
-        } else if ((in.speedKmh != null && in.speedKmh >= (fastPollHub ? 1.5f : 3.0f))
+        } else if ((in.speedKmh != null && in.speedKmh >= ((fastPollHub && !sccActive) ? 1.5f : 3.0f))
                 || (in.accelPedal != null && in.accelPedal >= STANDSTILL_RELEASE_ACCEL)) {
             lastBrakingNearStopMs = 0L;
         }

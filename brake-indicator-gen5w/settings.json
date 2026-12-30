@@ -22,6 +22,13 @@
       "description": "Connects via HMG-API's built-in @hmgapi-ble BLE central (hmgapi.client.Ble), automatically yielding to 127.0.0.1:35000 when obd-gen5w's ELM327 bridge is active so AT headers never collide. Both OBD modes log synchronized HMG-API + OBD ground-truth rows in RAM for USB CSV export."
     },
     {
+      "key": "obd_aux_telemetry",
+      "type": "toggle",
+      "title": "Log auxiliary OBD ground-truth (HV power, Auto-Hold, IMU)",
+      "default": true,
+      "description": "Interleaves read-only E-GMP UDS 0x22 reads of BMS (7E4/220101 HV power kW & motor RPM), IEB (7D1/220104 Auto-Hold & caliper/pedal pressure), and ADAS/IMU (730/22F010 accel) between primary 770/22BC06 brake-lamp polls for offline model training. Never feeds into the live HMG-API model and yields during brake-lamp transitions."
+    },
+    {
       "key": "signal_mode",
       "type": "choice",
       "title": "HMG-API brake model mode",

@@ -30,7 +30,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Material 3 widescreen dashboard for Brake Light Indicator v0.10.10 on Gen5W (1920x720):
+ * Material 3 widescreen dashboard for Brake Light Indicator v0.11.0 on Gen5W (1920x720):
  *  - Left Control Sidebar: Live brake-lamp & OBD status header card, stadium-pill Material 3
  *    controls (`Mark Log`, `Mode`, `Test (3s)`, `Export USB`, `Upload Cloud`, `Test Cloud`,
  *    `Update Model`, `Clear`, `BLE & Log`, and `Close`), and inline action feedback.
@@ -600,7 +600,7 @@ public final class MainActivity extends Activity
         configSummaryText.setSingleLine(true);
         configSummaryText.setEllipsize(TextUtils.TruncateAt.END);
         configSummaryText.setPadding(0, 4, 0, 0);
-        configSummaryText.setText("v0.10.10 \u00B7 Model " + engine.getActiveModelBadge());
+        configSummaryText.setText("v0.11.0 \u00B7 Model " + engine.getActiveModelBadge());
         sidebarFooterInfo.addView(configSummaryText);
 
         sidebar.addView(sidebarFooterInfo, new LinearLayout.LayoutParams(
@@ -1483,7 +1483,7 @@ public final class MainActivity extends Activity
         }
 
         setTextIfChanged(configSummaryText,
-                "v0.10.10 \u00B7 Model " + engine.getActiveModelBadge()
+                "v0.11.0 \u00B7 Model " + engine.getActiveModelBadge()
                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
         setTextIfChanged(modeToggleBtn, sidebarModeLabel(cfg.obdMode));
 
@@ -1491,19 +1491,31 @@ public final class MainActivity extends Activity
         refreshGroundTruthControls(snap);
         TelemetryRecorder.DriverGroundTruth gt = engine.getDriverGroundTruth();
 
-        // 1. Real OBD (770 / 22BC06)
+        // 1. Real OBD (770 / 22BC06 + interleaved aux BMS/IEB/IMU)
         if (snap.obdFresh) {
             if (snap.obd.brakeLampLit) {
                 rowRealObd.updateBadge(BADGE_LIT, snap.obd.pedalBit ? "ON \u00B7 PEDAL" : "ON \u00B7 REGEN");
             } else {
                 rowRealObd.updateBadge(BADGE_OFF, "OFF");
             }
-            rowRealObd.updateValue(
-                    String.format(Locale.US, "raw %d  \u00B7  %s  \u00B7  %d ms",
-                            Integer.valueOf(snap.obd.rawCode),
-                            snap.obd.transport,
-                            Long.valueOf(snap.obd.ageMsAt(snap.timestampMs))),
-                    M3_ON_SURFACE);
+            Elm327BrakeProtocol.ObdAuxSnapshot auxSnap = obdClient.getLatestAuxSnapshot();
+            StringBuilder obdVal = new StringBuilder(64);
+            obdVal.append(String.format(Locale.US, "raw %d  \u00B7  %s  \u00B7  %d ms",
+                    Integer.valueOf(snap.obd.rawCode),
+                    snap.obd.transport,
+                    Long.valueOf(snap.obd.ageMsAt(snap.timestampMs))));
+            if (auxSnap != null) {
+                long bmsAge = auxSnap.bmsAgeMsAt(snap.timestampMs);
+                if (auxSnap.bms != null && bmsAge >= 0L && bmsAge <= 10_000L) {
+                    obdVal.append(String.format(Locale.US, "  \u00B7  %+.1f kW",
+                            Float.valueOf(auxSnap.bms.hvPowerKw)));
+                }
+                long iebAge = auxSnap.iebAgeMsAt(snap.timestampMs);
+                if (auxSnap.ieb != null && iebAge >= 0L && iebAge <= 10_000L) {
+                    obdVal.append(auxSnap.ieb.autoHoldArmed ? "  \u00B7  AH ON" : "  \u00B7  AH OFF");
+                }
+            }
+            rowRealObd.updateValue(obdVal.toString(), M3_ON_SURFACE);
         } else {
             rowRealObd.updateBadge(
                     BADGE_OFF,
@@ -2030,7 +2042,7 @@ public final class MainActivity extends Activity
                                 : "";
                         actionNoticeText.setText(out.message + suffix);
                         setTextIfChanged(configSummaryText,
-                                "v0.10.10 \u00B7 Model " + engine.getActiveModelBadge()
+                                "v0.11.0 \u00B7 Model " + engine.getActiveModelBadge()
                                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
                         if (bleLogPanelVisible) {
                             setTextIfChanged(transitionLogText, engine.getRecorder().recentTransitionsText(35));
@@ -2053,7 +2065,7 @@ public final class MainActivity extends Activity
                     public void run() {
                         actionNoticeText.setText(out.message);
                         setTextIfChanged(configSummaryText,
-                                "v0.10.10 \u00B7 Model " + engine.getActiveModelBadge()
+                                "v0.11.0 \u00B7 Model " + engine.getActiveModelBadge()
                                         + " \u00B7 HMG: " + engine.getHmgStatusSummary());
                         if (bleLogPanelVisible) {
                             setTextIfChanged(transitionLogText, engine.getRecorder().recentTransitionsText(35));

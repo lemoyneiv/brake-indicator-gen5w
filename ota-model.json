@@ -1,6 +1,6 @@
 {
-  "model_version": "2026.12.12.1",
-  "model_seq": 2026121201,
+  "model_version": "2026.12.30.1",
+  "model_seq": 2026123001,
   "min_host_api": 1,
   "max_host_api": 1,
   "entry_class": "dev.lemoyne.brakeindicator.model.OtaBrakeEvaluator"

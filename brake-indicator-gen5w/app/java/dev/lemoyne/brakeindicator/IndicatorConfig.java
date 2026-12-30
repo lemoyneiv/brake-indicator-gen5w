@@ -114,6 +114,7 @@ public final class IndicatorConfig {
     public final boolean cloudAllowLte;
     public final boolean usbBackupWhenCloud;
     public final boolean autoUpdateModel;
+    public final boolean obdAuxTelemetry;
 
     public IndicatorConfig(
             ObdMode obdMode,
@@ -143,6 +144,7 @@ public final class IndicatorConfig {
                 true,
                 true,
                 false,
+                true,
                 true);
     }
 
@@ -175,6 +177,7 @@ public final class IndicatorConfig {
                 true,
                 true,
                 false,
+                true,
                 true);
     }
 
@@ -210,6 +213,7 @@ public final class IndicatorConfig {
                 autoUploadCloud,
                 cloudAllowLte,
                 usbBackupWhenCloud,
+                true,
                 true);
     }
 
@@ -230,6 +234,44 @@ public final class IndicatorConfig {
             boolean cloudAllowLte,
             boolean usbBackupWhenCloud,
             boolean autoUpdateModel) {
+        this(
+                obdMode,
+                signalMode,
+                offState,
+                anchor,
+                xOffsetPx,
+                yOffsetPx,
+                iconSizePx,
+                pressureThreshold,
+                decelThresholdMps2,
+                standstillHold,
+                bridgePort,
+                autoExportUsb,
+                autoUploadCloud,
+                cloudAllowLte,
+                usbBackupWhenCloud,
+                autoUpdateModel,
+                true);
+    }
+
+    public IndicatorConfig(
+            ObdMode obdMode,
+            SignalMode signalMode,
+            OffState offState,
+            Anchor anchor,
+            int xOffsetPx,
+            int yOffsetPx,
+            int iconSizePx,
+            float pressureThreshold,
+            float decelThresholdMps2,
+            boolean standstillHold,
+            int bridgePort,
+            boolean autoExportUsb,
+            boolean autoUploadCloud,
+            boolean cloudAllowLte,
+            boolean usbBackupWhenCloud,
+            boolean autoUpdateModel,
+            boolean obdAuxTelemetry) {
         this.obdMode = obdMode == null ? ObdMode.OBD_WHEN_CONNECTED : obdMode;
         this.signalMode = signalMode == null ? SignalMode.PRESSURE_AND_DECEL : signalMode;
         this.offState = offState == null ? OffState.HIDDEN : offState;
@@ -246,6 +288,7 @@ public final class IndicatorConfig {
         this.cloudAllowLte = cloudAllowLte;
         this.usbBackupWhenCloud = usbBackupWhenCloud;
         this.autoUpdateModel = autoUpdateModel;
+        this.obdAuxTelemetry = obdAuxTelemetry;
     }
 
     public static IndicatorConfig defaults() {
@@ -265,6 +308,7 @@ public final class IndicatorConfig {
                 true,
                 true,
                 false,
+                true,
                 true);
     }
 
@@ -288,6 +332,7 @@ public final class IndicatorConfig {
         boolean allowLte = parseBoolean(values.get("cloud_allow_lte"), true);
         boolean usbBackup = parseBoolean(values.get("usb_backup_when_cloud"), false);
         boolean autoModel = parseBoolean(values.get("auto_update_model"), true);
+        boolean auxObd = parseBoolean(values.get("obd_aux_telemetry"), true);
         return new IndicatorConfig(
                 obdMode,
                 mode,
@@ -304,7 +349,8 @@ public final class IndicatorConfig {
                 autoCloud,
                 allowLte,
                 usbBackup,
-                autoModel);
+                autoModel,
+                auxObd);
     }
 
     /** Icon cell width matches Gen5W's ~1.42:1 status bar cell aspect ratio (51x36 at height 36). */

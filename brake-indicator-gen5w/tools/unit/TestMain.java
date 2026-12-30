@@ -111,6 +111,7 @@ public final class TestMain {
         testModel202611201PreSccL1FixedL1SelfClearAndTurnOutGuard();
         testModel202611221FixedL1GradeHysteresisWotSettleAndIebRollback();
         testModel202612121FixedL1AutoHoldOffIebBlendAndLowSpdScc();
+        testModel202612301CreepPrsrFixedL2AndLowSpdScc();
         testIndicatorConfigModesAndLegacyCompatibility();
         testBrakeEvaluatorCachedSpeedAndObdModes();
         testBrakeEvaluatorLegacyHub650msPollAlignment();
@@ -126,6 +127,7 @@ public final class TestMain {
         testV0108HomeWifiDiskSpoolIgOffAndLteBackoff();
         testV0109ObdUdsDiffProbeSafetySweepAndUpload();
         testV01010WiderEgmpUdsKwpProbeAndGuardrails();
+        testV0110AuxObdDecodersInterleavingAndCsv();
 
         System.out.println(passed + " ok, " + failed + " failed");
         if (failed > 0) {
@@ -932,14 +934,19 @@ public final class TestMain {
         eq("L2 low-speed (<20.5 km/h) creep-taper coast does not false-trigger",
                 Boolean.FALSE, Boolean.valueOf(sccSnap.modelIlluminated));
 
-        // Lift off at 44 km/h in L2 -> immediate onset, then gentle 5.5% throttle -> immediate release!
+        // Decelerate at 44 km/h in L2 (~1.25 m/s^2 >= 1.10 m/s^2 fast-Hub onset) -> lights REGEN_DECEL,
+        // then gentle 5.5% throttle -> immediate release!
+        spd = 44.8f;
+        for (int tick = 0; tick <= 8; tick++) {
+            if (tick > 0) spd -= 0.225f; // ~1.25 m/s^2
+            sccSnap = evScc.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, 0.0f, spd, 0.0f, 0.0f, Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, 70.0f,
+                    BrakeEvaluator.ObdSample.disconnected(), 0L));
+            t += 50L;
+        }
+        eq("L2 decel at 44 km/h (>=1.10 m/s^2) lights REGEN_DECEL", Boolean.TRUE, Boolean.valueOf(sccSnap.modelIlluminated));
         sccSnap = evScc.evaluate(cfg, new BrakeEvaluator.Input(
-                t, 0.0f, 44.0f, 0.0f, 0.0f, Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, 70.0f,
-                BrakeEvaluator.ObdSample.disconnected(), 0L));
-        eq("L2 lift-off at 44 km/h lights immediately", Boolean.TRUE, Boolean.valueOf(sccSnap.modelIlluminated));
-        t += 50L;
-        sccSnap = evScc.evaluate(cfg, new BrakeEvaluator.Input(
-                t, 0.0f, 43.8f, 5.5f, 0.0f, Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, 70.0f,
+                t, 0.0f, spd - 0.1f, 5.5f, 0.0f, Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, 70.0f,
                 BrakeEvaluator.ObdSample.disconnected(), 0L));
         eq("L2 gentle 5.5% throttle releases REGEN_DECEL immediately without 1.5s tail",
                 Boolean.FALSE, Boolean.valueOf(sccSnap.modelIlluminated));
@@ -1081,26 +1088,30 @@ public final class TestMain {
         String csv = rec.toCsvString();
         String[] lines = csv.trim().split("\n");
         eq("CSV has header + 6 data rows", Integer.valueOf(7), Integer.valueOf(lines.length));
-        eq("CSV header includes inferred_regen_level through driver_gt_age_s,ui_focused",
+        eq("CSV header includes inferred_regen_level through ui_focused and 15 aux-OBD columns",
                 Boolean.TRUE,
                 Boolean.valueOf(lines[0].endsWith(
                         "inferred_regen_level,hev_regen_raw,inferred_auto_regen,inferred_scc,"
                                 + "driver_regen_level,driver_auto_regen,driver_scc,driver_autohold,"
-                                + "driver_gt_age_s,ui_focused")));
-        eq("CSV row 3 records REGEN_DECEL, raw 44, pedal=0, i-Pedal(4), unlabeled GT",
+                                + "driver_gt_age_s,ui_focused,"
+                                + "obd_hv_power_kw,obd_hv_current_a,obd_motor1_rpm,obd_motor2_rpm,obd_bms_age_ms,"
+                                + "obd_ieb_autohold,obd_ieb_standstill_hold,obd_ieb_pedal_sw,obd_ieb_caliper_raw,obd_ieb_pedal_raw,obd_ieb_age_ms,"
+                                + "obd_imu_ax_raw,obd_imu_ay_raw,obd_imu_az_raw,obd_imu_age_ms")));
+        eq("CSV row 3 records REGEN_DECEL, raw 44, pedal=0, i-Pedal(4), unlabeled GT, blank aux-OBD",
                 Boolean.TRUE,
                 Boolean.valueOf(lines[3].contains(",1,REGEN_DECEL,1,1,BLE,")
-                        && lines[3].endsWith(",44,1,0,4,,0,0,,,,,,0")));
-        eq("CSV row 4 records BRAKE_PRESSURE, raw 45, pedal=1, i-Pedal(4), unlabeled GT",
+                        && lines[3].endsWith(",44,1,0,4,,0,0,,,,,,0,,,,,,,,,,,,,,,")));
+        eq("CSV row 4 records BRAKE_PRESSURE, raw 45, pedal=1, i-Pedal(4), unlabeled GT, blank aux-OBD",
                 Boolean.TRUE,
                 Boolean.valueOf(lines[4].contains(",1,BRAKE_PRESSURE,1,1,BLE,")
-                        && lines[4].endsWith(",45,1,1,4,,0,0,,,,,,0")));
+                        && lines[4].endsWith(",45,1,1,4,,0,0,,,,,,0,,,,,,,,,,,,,,,")));
 
         String summary = rec.buildSummaryReport(
                 IndicatorConfig.defaults(), "BLE @hmgapi-ble (Veepeak)", "OK (20Hz)", null);
-        eq("Summary banner is v0.10.8 with Active Brake Model",
-                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.10.8 Calibration Summary")
-                        && summary.contains("Active Brake Model  :")));
+        eq("Summary banner is v0.11.0 with Active Brake Model and Aux OBD Telemetry",
+                Boolean.TRUE, Boolean.valueOf(summary.contains("v0.11.0 Calibration Summary")
+                        && summary.contains("Active Brake Model  :")
+                        && summary.contains("Aux OBD Telemetry   :")));
         eq("Summary includes confusion matrix and Pedal Switch Rec.",
                 Boolean.TRUE, Boolean.valueOf(summary.contains("TP=2  FP=1  TN=2  FN=1")
                         && summary.contains("Pedal Switch Rec.   : 100.0% (1/1 ticks)")
@@ -4734,13 +4745,13 @@ public final class TestMain {
         String[] lines = csv.trim().split("\n");
         // Row for driveMatch (index 5 in lines: 2 parked + driveLearning + driveMismatch + driveMatch)
         eq("v0.10.0 CSV driveMatch row encodes driver_regen=3, auto=0, scc=0, autohold=1, age=15, ui_focused=1",
-                Boolean.TRUE, Boolean.valueOf(lines[5].endsWith(",3,,0,0,3,0,0,1,15,1")));
+                Boolean.TRUE, Boolean.valueOf(lines[5].endsWith(",3,,0,0,3,0,0,1,15,1,,,,,,,,,,,,,,,")));
         // Row for bgSnap (index 6): ui_focused=0, age=24
         eq("v0.10.0 CSV background row encodes ui_focused=0 and age=24",
-                Boolean.TRUE, Boolean.valueOf(lines[6].endsWith(",3,,0,0,3,0,0,1,24,0")));
+                Boolean.TRUE, Boolean.valueOf(lines[6].endsWith(",3,,0,0,3,0,0,1,24,0,,,,,,,,,,,,,,,")));
         // Row for sccTick (index 8): inferred_scc=1, driver_regen=2, driver_scc=1, age=1, ui_focused=1
         eq("v0.10.0 CSV SCC row encodes inferred_scc=1, driver_regen=2, driver_scc=1",
-                Boolean.TRUE, Boolean.valueOf(lines[8].endsWith(",2,,0,1,2,0,1,1,1,1")));
+                Boolean.TRUE, Boolean.valueOf(lines[8].endsWith(",2,,0,1,2,0,1,1,1,1,,,,,,,,,,,,,,,")));
 
         String sum = rec.buildSummaryReport(IndicatorConfig.defaults(), "BLE OK", "OK (20Hz)", null);
         eq("v0.10.0 summary reports separate High-Conf vs Carry-Fwd regen accuracy and Auto-Hold ticks",
@@ -5490,8 +5501,8 @@ public final class TestMain {
     private static void testModel202612121FixedL1AutoHoldOffIebBlendAndLowSpdScc() {
         IndicatorConfig cfg = IndicatorConfig.defaults();
         BrakeEvaluator ev = new BrakeEvaluator();
-        eq("model 2026.12.12.1 version and seq constants",
-                "2026.12.12.1/2026121201",
+        eq("model 2026.12.30.1 version and seq constants",
+                "2026.12.30.1/2026123001",
                 ev.modelVersion() + "/" + ev.modelSeq());
 
         long t = 10_000L;
@@ -5796,6 +5807,156 @@ public final class TestMain {
         }
         eq("2026.12.12.1 highway >=70 km/h L2 taper below 0.85 m/s^2 releases REGEN_DECEL immediately",
                 "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+    }
+
+    private static void testModel202612301CreepPrsrFixedL2AndLowSpdScc() {
+        IndicatorConfig cfg = IndicatorConfig.defaults();
+
+        // 1. Low-speed moving creep (1.5-5.0 km/h) IEB residual-pressure guard:
+        //    mild decel 0.20..0.90 m/s^2 ignores 0.50 bar residual bleed, lights at 0.75 bar,
+        //    and creep acceleration (<= -0.10 m/s^2) releases 0.35 bar IEB residual.
+        BrakeEvaluator creepEv = new BrakeEvaluator();
+        long t = 10_000L;
+        float spd = 4.6f;
+        BrakeEvaluator.Snapshot snap = null;
+        for (int i = 0; i < 12; i++) { // 0.60s gentle ~0.45 m/s^2 creep decel at 4.6 -> 3.6 km/h
+            t += 50L;
+            spd -= 0.081f;
+            snap = creepEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.50f), Float.valueOf(spd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 low-speed creep (1.5-5 km/h, mild decel) suppresses 0.50 bar IEB residual bleed",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+
+        t += 50L;
+        spd -= 0.081f;
+        snap = creepEv.evaluate(cfg, new BrakeEvaluator.Input(
+                t, Float.valueOf(0.75f), Float.valueOf(spd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        eq("2026.12.30.1 low-speed creep 0.75 bar (>= 0.66 bar) illuminates BRAKE_PRESSURE",
+                "true/BRAKE_PRESSURE", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // Release pedal and accelerate forward in creep (2.4 -> 4.2 km/h, decel <= -0.10) with 0.35 bar bleed -> OFF
+        for (int i = 0; i < 10; i++) {
+            t += 50L;
+            spd += 0.140f;
+            snap = creepEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.35f), Float.valueOf(Math.min(4.8f, spd)), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 low-speed creep acceleration (<= -0.10 m/s^2) releases 0.35 bar IEB bleed",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // 2. Fixed L2 on 20 Hz fast Hub:
+        //    mild ~0.95 m/s^2 uphill zero-pedal coast at 48 km/h stays OFF (onset raised 0.92 -> 1.10 m/s^2,
+        //    and fast-Hub liftoff anticipation gated to >= L3), while >= 1.25 m/s^2 lights REGEN_DECEL.
+        BrakeEvaluator l2Ev = new BrakeEvaluator();
+        t = 10_000L;
+        spd = 52.0f;
+        for (int i = 0; i < 44; i++) { // lock fixed L2
+            t += 50L;
+            spd -= 0.220f;
+            float qSpd = Math.round(spd / 0.8f) * 0.8f;
+            snap = l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 urban coast locks fixed L2",
+                "2/false", snap.inferredRegenLevel + "/" + snap.autoRegenActive);
+
+        // Cruise at 48 km/h then lift off into a mild ~0.95 m/s^2 coast -> stays OFF!
+        for (int i = 0; i < 16; i++) {
+            t += 50L;
+            l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(48.0f), Float.valueOf(18.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        spd = 48.0f;
+        for (int i = 0; i < 12; i++) {
+            t += 50L;
+            spd -= 0.171f; // ~0.95 m/s^2 (< 1.10 m/s^2 fixed-L2 fast-Hub onset)
+            snap = l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(spd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 fixed L2 fast-Hub mild ~0.95 m/s^2 coast stays OFF (no premature liftoff FP)",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // Stronger ~1.30 m/s^2 decel in fixed L2 -> lights REGEN_DECEL, then >=35 km/h taper to ~0.70 m/s^2 releases!
+        for (int i = 0; i < 10; i++) {
+            t += 50L;
+            spd -= 0.235f; // ~1.30 m/s^2
+            snap = l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(spd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 fixed L2 fast-Hub ~1.30 m/s^2 coast lights REGEN_DECEL",
+                "true/REGEN_DECEL", snap.modelIlluminated + "/" + snap.modelSource);
+
+        for (int i = 0; i < 16; i++) { // taper to ~0.60 m/s^2 while still >= 35 km/h
+            t += 50L;
+            spd -= 0.108f;
+            snap = l2Ev.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(spd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 fixed L2 >=35 km/h taper below 0.85 m/s^2 releases REGEN_DECEL",
+                "false/OFF", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // 3. Low/mid-speed SCC (< 55 km/h): onset at 0.50 m/s^2 (>= 0.44 m/s^2) and 800 ms standstill hold:
+        BrakeEvaluator sccEv = new BrakeEvaluator();
+        t = 10_000L;
+        spd = 24.0f;
+        for (int i = 0; i < 40; i++) { // zero-pedal acceleration 24 -> 36 km/h latches SCC
+            t += 50L;
+            spd += 0.30f;
+            float qSpd = Math.round(spd / 0.8f) * 0.8f;
+            snap = sccEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(qSpd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 zero-pedal acceleration latches SCC", Boolean.TRUE, Boolean.valueOf(snap.sccActive));
+
+        // Gentle ~0.52 m/s^2 SCC decel below 55 km/h -> illuminates REGEN_DECEL (onset lowered to 0.44 m/s^2)
+        for (int i = 0; i < 20; i++) {
+            t += 50L;
+            spd -= 0.095f;
+            snap = sccEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(spd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 low/mid-speed SCC (<55 km/h) lights REGEN_DECEL at ~0.52 m/s^2",
+                "true/REGEN_DECEL", snap.modelIlluminated + "/" + snap.modelSource);
+
+        // Come to a stop in SCC without foot brake, hold 0 km/h for 950 ms -> STANDSTILL_HOLD latches (<= 800 ms)!
+        for (int i = 0; i < 18; i++) {
+            t += 50L;
+            spd = Math.max(0.0f, spd - 2.0f);
+            snap = sccEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(spd), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.valueOf(spd >= 1.5f), Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        for (int i = 0; i < 19; i++) { // 950 ms stationary at 0 km/h in SCC
+            t += 50L;
+            snap = sccEv.evaluate(cfg, new BrakeEvaluator.Input(
+                    t, Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f), Float.valueOf(0.0f),
+                    Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Float.valueOf(75.0f),
+                    BrakeEvaluator.ObdSample.disconnected(), 0L, -1, t));
+        }
+        eq("2026.12.30.1 SCC zero-pressure stop latches STANDSTILL_HOLD within 950 ms",
+                "true/STANDSTILL_HOLD", snap.modelIlluminated + "/" + snap.modelSource);
     }
 
     private static byte[] makeValidDexStub() {
@@ -7137,6 +7298,393 @@ public final class TestMain {
         }
         eq("v0.10.10 Every DID/LID in all 16 default targets passes read-only guardrails with zero duplicates",
                 Boolean.TRUE, Boolean.valueOf(allTargetsSafeAndUnique && totalDefaultQueries > 500));
+    }
+
+    private static String encodeIsoTpMultiFrame(String rxCanId3Hex, String payloadHex) {
+        byte[] p = Elm327BrakeProtocol.hexToBytes(payloadHex);
+        StringBuilder sb = new StringBuilder();
+        int len = p.length;
+        int pciHi = 0x10 | ((len >>> 8) & 0x0F);
+        int pciLo = len & 0xFF;
+        sb.append(rxCanId3Hex)
+          .append(String.format(java.util.Locale.US, "%02X%02X", Integer.valueOf(pciHi), Integer.valueOf(pciLo)));
+        int off = 0;
+        for (int i = 0; i < 6; i++) {
+            int b = off < len ? (p[off++] & 0xFF) : 0xAA;
+            sb.append(String.format(java.util.Locale.US, "%02X", Integer.valueOf(b)));
+        }
+        sb.append("\r");
+        int seq = 1;
+        while (off < len) {
+            sb.append(rxCanId3Hex)
+              .append(String.format(java.util.Locale.US, "%02X", Integer.valueOf(0x20 | (seq & 0x0F))));
+            for (int i = 0; i < 7; i++) {
+                int b = off < len ? (p[off++] & 0xFF) : 0xAA;
+                sb.append(String.format(java.util.Locale.US, "%02X", Integer.valueOf(b)));
+            }
+            sb.append("\r");
+            seq++;
+        }
+        return sb.toString();
+    }
+
+    private static void testV0110AuxObdDecodersInterleavingAndCsv() throws Exception {
+        // 1. Strict read-only aux-OBD allowlist & unchanged primary isSafeCommand lock
+        String[] allowedAux = {
+            "ATSH7E4", "ATCRA7EC", "220101",
+            "ATSH7D1", "ATCRA7D9", "220104",
+            "ATSH730", "ATCRA738", "22F010",
+            "ATSH770", "ATCRA778"
+        };
+        boolean allAllowed = true;
+        for (int i = 0; i < allowedAux.length; i++) {
+            if (!Elm327BrakeProtocol.isSafeAuxTelemetryCommand(allowedAux[i])) {
+                allAllowed = false;
+            }
+        }
+        eq("v0.11.0 isSafeAuxTelemetryCommand permits all 11 read-only BMS/IEB/IMU & 770-restore cmds",
+                Boolean.TRUE, Boolean.valueOf(allAllowed));
+        eq("v0.11.0 isSafeAuxTelemetryCommand blocks VIN 22F190",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeAuxTelemetryCommand("22F190")));
+        eq("v0.11.0 isSafeAuxTelemetryCommand blocks UDS write 2E0101",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeAuxTelemetryCommand("2E0101")));
+        eq("v0.11.0 isSafeAuxTelemetryCommand blocks KWP 2101",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeAuxTelemetryCommand("2101")));
+        eq("v0.11.0 isSafeAuxTelemetryCommand blocks ATZ reset",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeAuxTelemetryCommand("ATZ")));
+        eq("v0.11.0 isSafeAuxTelemetryCommand blocks unlisted ECU ATSH7E2",
+                Boolean.FALSE, Boolean.valueOf(Elm327BrakeProtocol.isSafeAuxTelemetryCommand("ATSH7E2")));
+        eq("v0.11.0 primary isSafeCommand stays locked to 22BC06 (rejects 220101/220104/22F010)",
+                Boolean.FALSE,
+                Boolean.valueOf(Elm327BrakeProtocol.isSafeCommand("220101")
+                        || Elm327BrakeProtocol.isSafeCommand("220104")
+                        || Elm327BrakeProtocol.isSafeCommand("22F010")));
+
+        // 2. Real Ioniq 5 Sweep #1 raw payloads framed as multi-frame ISO-TP wire responses
+        final String bmsRealHex =
+                "620101EFFBE7EF9A000000000000171D92090405060608060028C52EC45100008F000528A900050BF70003D0FC0003A266038D1E330002F700120017068F";
+        final String bmsWire = encodeIsoTpMultiFrame("7EC", bmsRealHex);
+        Elm327BrakeProtocol.AuxBmsReading bms = Elm327BrakeProtocol.decodeBms220101(bmsWire);
+        eq("v0.11.0 BMS 7E4/220101 decodes real Ioniq 5 I=+2.3A, V=757.0V, P=+1.74kW, m1=18, m2=23",
+                Boolean.TRUE,
+                Boolean.valueOf(bms != null
+                        && Math.abs(bms.hvCurrentA - 2.3f) < 0.05f
+                        && Math.abs(bms.hvVoltageV - 757.0f) < 0.05f
+                        && Math.abs(bms.hvPowerKw - 1.7411f) < 0.01f
+                        && bms.motor1Rpm == 18
+                        && bms.motor2Rpm == 23));
+
+        // Negative HV regen current (-65.0 A = 0xFD76) at 760.0 V (0x1DB0) -> -49.40 kW!
+        byte[] regenBytes = Elm327BrakeProtocol.hexToBytes(bmsRealHex);
+        regenBytes[13] = (byte) 0xFD;
+        regenBytes[14] = (byte) 0x76; // -650 tenths = -65.0 A
+        regenBytes[15] = (byte) 0x1D;
+        regenBytes[16] = (byte) 0xB0; // 7600 tenths = 760.0 V
+        Elm327BrakeProtocol.AuxBmsReading bmsRegen = Elm327BrakeProtocol.decodeBms220101(
+                encodeIsoTpMultiFrame("7EC", Elm327BrakeProtocol.bytesToHex(regenBytes)));
+        eq("v0.11.0 BMS 7E4/220101 decodes signed negative HV regen (-65.0A @ 760.0V = -49.40kW)",
+                Boolean.TRUE,
+                Boolean.valueOf(bmsRegen != null
+                        && Math.abs(bmsRegen.hvCurrentA - (-65.0f)) < 0.05f
+                        && Math.abs(bmsRegen.hvPowerKw - (-49.40f)) < 0.05f));
+        eq("v0.11.0 BMS decoder rejects UDS NRC 7F 22 31",
+                null, Elm327BrakeProtocol.decodeBms220101("7EC037F2231AAAAAAAA"));
+
+        final String iebPedalHex =
+                "620104FFFEFFFC0000000004BC0000000000F80C2D7FFF00F0F0F4FCD5FD000011D4FFDFF5FFF500000E4CFCFFFA";
+        final String iebAhLiftedHex =
+                "620104FFFEFFFC0000000004BC00000000000C02F27FFF00F0F2F0FDD5FD000011D40018F5FFF600000000FCFFF9";
+        final String iebAhWire = encodeIsoTpMultiFrame("7D9", iebAhLiftedHex);
+        Elm327BrakeProtocol.AuxIebReading iebPed = Elm327BrakeProtocol.decodeIeb220104(
+                encodeIsoTpMultiFrame("7D9", iebPedalHex));
+        Elm327BrakeProtocol.AuxIebReading iebAh = Elm327BrakeProtocol.decodeIeb220104(iebAhWire);
+        eq("v0.11.0 IEB 7D1/220104 decodes foot-pedal frame (AH=false, hold=false, pedSw=true, cal=3117, ped=3660)",
+                Boolean.TRUE,
+                Boolean.valueOf(iebPed != null
+                        && !iebPed.autoHoldArmed && !iebPed.standstillHoldFlag && iebPed.pedalSwitchFlag
+                        && iebPed.caliperPressureRaw == 3117 && iebPed.pedalPressureRaw == 3660));
+        eq("v0.11.0 IEB 7D1/220104 decodes Auto-Hold clamped foot-lifted frame (AH=true, hold=true, pedSw=false, cal=754, ped=0)",
+                Boolean.TRUE,
+                Boolean.valueOf(iebAh != null
+                        && iebAh.autoHoldArmed && iebAh.standstillHoldFlag && !iebAh.pedalSwitchFlag
+                        && iebAh.caliperPressureRaw == 754 && iebAh.pedalPressureRaw == 0));
+
+        final String imuRealHex =
+                "62F010FFFF00000000000000000000DFFF427F917E1080000001D93935052E0D9113";
+        final String imuWire = encodeIsoTpMultiFrame("738", imuRealHex);
+        Elm327BrakeProtocol.AuxImuReading imu = Elm327BrakeProtocol.decodeImu22F010(imuWire);
+        eq("v0.11.0 ADAS/IMU 730/22F010 decodes 3-axis offset-binary channels (ax=-190, ay=-367, az=16)",
+                Boolean.TRUE,
+                Boolean.valueOf(imu != null && imu.axRaw == -190 && imu.ayRaw == -367 && imu.azRaw == 16));
+
+        // 3. IndicatorConfig obd_aux_telemetry default & override
+        eq("v0.11.0 IndicatorConfig.defaults().obdAuxTelemetry is true",
+                Boolean.TRUE, Boolean.valueOf(IndicatorConfig.defaults().obdAuxTelemetry));
+        Map<String, String> auxOffMap = new java.util.LinkedHashMap<String, String>();
+        auxOffMap.put("obd_aux_telemetry", "false");
+        eq("v0.11.0 IndicatorConfig.fromMap respects obd_aux_telemetry=false",
+                Boolean.FALSE, Boolean.valueOf(IndicatorConfig.fromMap(auxOffMap).obdAuxTelemetry));
+
+        // 4A. Loopback TCP bridge interleaving: polls BMS + IEB + IMU and ALWAYS restores ATSH770/ATCRA778
+        final List<String> run1Cmds = Collections.synchronizedList(new ArrayList<String>());
+        final ServerSocket srv1 = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"));
+        final int port1 = srv1.getLocalPort();
+        Thread t1 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Socket c = srv1.accept();
+                    c.setSoTimeout(3000);
+                    InputStream in = c.getInputStream();
+                    OutputStream out = c.getOutputStream();
+                    String curHeader = "770";
+                    StringBuilder line = new StringBuilder();
+                    int ch;
+                    while ((ch = in.read()) != -1) {
+                        if (ch == '\r' || ch == '\n') {
+                            String cmd = line.toString().trim().toUpperCase(java.util.Locale.US);
+                            line.setLength(0);
+                            if (cmd.isEmpty()) continue;
+                            run1Cmds.add(cmd);
+                            if ("ATI".equals(cmd)) {
+                                out.write("ELM327 v1.5\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if (cmd.startsWith("ATSH")) {
+                                curHeader = cmd.substring(4);
+                                out.write("OK\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if (cmd.startsWith("AT")) {
+                                out.write("OK\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if ("22BC06".equals(cmd) && "770".equals(curHeader)) {
+                                out.write("778100A62BC06010203\r778210400000000AAAA\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if ("220101".equals(cmd) && "7E4".equals(curHeader)) {
+                                out.write((bmsWire + ">").getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if ("220104".equals(cmd) && "7D1".equals(curHeader)) {
+                                out.write((iebAhWire + ">").getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if ("22F010".equals(cmd) && "730".equals(curHeader)) {
+                                out.write((imuWire + ">").getBytes(Elm327BrakeProtocol.ASCII));
+                            } else {
+                                out.write("NO DATA\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            }
+                            out.flush();
+                        } else {
+                            line.append((char) ch);
+                        }
+                    }
+                    c.close();
+                } catch (Throwable ignored) {}
+            }
+        });
+        t1.setDaemon(true);
+        t1.start();
+
+        ObdBrakeClient cli1 = ObdBrakeClient.createForTest(null, null, null, null, port1);
+        cli1.setInParkAtRest(false);
+        cli1.updateAuxVehicleSpeed(45.0f);
+        cli1.configureAuxTelemetryForTest(true, 9, 2, 0L, 0L, 5000L, 5000L, 5000L);
+        boolean ok1 = cli1.tryRunLoopbackBridgeSession(port1);
+        srv1.close();
+        t1.join(1000L);
+        Elm327BrakeProtocol.ObdAuxSnapshot snap1 = cli1.getLatestAuxSnapshot();
+        boolean restoredAfterEveryAux = true;
+        int auxSwitchesSeen = 0;
+        for (int i = 0; i < run1Cmds.size(); i++) {
+            String c = run1Cmds.get(i);
+            if ("220101".equals(c) || "220104".equals(c) || "22F010".equals(c)) {
+                auxSwitchesSeen++;
+                if (i + 2 >= run1Cmds.size()
+                        || !"ATSH770".equals(run1Cmds.get(i + 1))
+                        || !"ATCRA778".equals(run1Cmds.get(i + 2))) {
+                    restoredAfterEveryAux = false;
+                }
+            }
+        }
+        eq("v0.11.0 Bridge interleaving polls all 3 aux ECUs (BMS+IEB+IMU) and populates ObdAuxSnapshot",
+                Boolean.TRUE,
+                Boolean.valueOf(ok1 && auxSwitchesSeen == 3
+                        && snap1.bms != null && snap1.bms.motor1Rpm == 18
+                        && snap1.ieb != null && snap1.ieb.autoHoldArmed && snap1.ieb.caliperPressureRaw == 754
+                        && snap1.imu != null && snap1.imu.axRaw == -190));
+        eq("v0.11.0 Bridge ALWAYS restores ATSH770 + ATCRA778 immediately after every aux-OBD read",
+                Boolean.TRUE, Boolean.valueOf(restoredAfterEveryAux));
+
+        // 4B. Brake-lamp edge deferral: lamp flips OFF -> ON on read #2, edgeQuietMs=60s -> 0 aux queries!
+        final List<String> run2Cmds = Collections.synchronizedList(new ArrayList<String>());
+        final ServerSocket srv2 = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"));
+        final int port2 = srv2.getLocalPort();
+        Thread t2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Socket c = srv2.accept();
+                    c.setSoTimeout(3000);
+                    InputStream in = c.getInputStream();
+                    OutputStream out = c.getOutputStream();
+                    int bcCount = 0;
+                    StringBuilder line = new StringBuilder();
+                    int ch;
+                    while ((ch = in.read()) != -1) {
+                        if (ch == '\r' || ch == '\n') {
+                            String cmd = line.toString().trim().toUpperCase(java.util.Locale.US);
+                            line.setLength(0);
+                            if (cmd.isEmpty()) continue;
+                            run2Cmds.add(cmd);
+                            if ("ATI".equals(cmd)) {
+                                out.write("ELM327 v1.5\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if (cmd.startsWith("AT")) {
+                                out.write("OK\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if ("22BC06".equals(cmd)) {
+                                bcCount++;
+                                String resp = (bcCount >= 2)
+                                        ? "778100A62BC06010203\r77821042C000000AAAA\r>"
+                                        : "778100A62BC06010203\r778210400000000AAAA\r>";
+                                out.write(resp.getBytes(Elm327BrakeProtocol.ASCII));
+                            } else {
+                                out.write("NO DATA\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            }
+                            out.flush();
+                        } else {
+                            line.append((char) ch);
+                        }
+                    }
+                    c.close();
+                } catch (Throwable ignored) {}
+            }
+        });
+        t2.setDaemon(true);
+        t2.start();
+
+        ObdBrakeClient cli2 = ObdBrakeClient.createForTest(null, null, null, null, port2);
+        cli2.setInParkAtRest(false);
+        cli2.updateAuxVehicleSpeed(40.0f);
+        cli2.configureAuxTelemetryForTest(true, 6, 2, 0L, 60_000L, 10L, 10L, 10L);
+        cli2.tryRunLoopbackBridgeSession(port2);
+        srv2.close();
+        t2.join(1000L);
+        boolean sawAnyAuxDuringEdge = run2Cmds.contains("220101")
+                || run2Cmds.contains("220104") || run2Cmds.contains("22F010");
+        eq("v0.11.0 Aux-OBD defers completely during brake-lamp edge-quiet window",
+                Boolean.FALSE, Boolean.valueOf(sawAnyAuxDuringEdge));
+
+        // 4C. 3-strike disable on unsupported IMU ECU (730/22F010 answers NO DATA)
+        final List<String> run3Cmds = Collections.synchronizedList(new ArrayList<String>());
+        final ServerSocket srv3 = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"));
+        final int port3 = srv3.getLocalPort();
+        Thread t3 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Socket c = srv3.accept();
+                    c.setSoTimeout(3000);
+                    InputStream in = c.getInputStream();
+                    OutputStream out = c.getOutputStream();
+                    String curHeader = "770";
+                    StringBuilder line = new StringBuilder();
+                    int ch;
+                    while ((ch = in.read()) != -1) {
+                        if (ch == '\r' || ch == '\n') {
+                            String cmd = line.toString().trim().toUpperCase(java.util.Locale.US);
+                            line.setLength(0);
+                            if (cmd.isEmpty()) continue;
+                            run3Cmds.add(cmd);
+                            if ("ATI".equals(cmd)) {
+                                out.write("ELM327 v1.5\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if (cmd.startsWith("ATSH")) {
+                                curHeader = cmd.substring(4);
+                                out.write("OK\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if (cmd.startsWith("AT")) {
+                                out.write("OK\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if ("22BC06".equals(cmd) && "770".equals(curHeader)) {
+                                Thread.sleep(2L);
+                                out.write("778100A62BC06010203\r778210400000000AAAA\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if ("220101".equals(cmd) && "7E4".equals(curHeader)) {
+                                out.write((bmsWire + ">").getBytes(Elm327BrakeProtocol.ASCII));
+                            } else if ("220104".equals(cmd) && "7D1".equals(curHeader)) {
+                                out.write((iebAhWire + ">").getBytes(Elm327BrakeProtocol.ASCII));
+                            } else {
+                                out.write("NO DATA\r>".getBytes(Elm327BrakeProtocol.ASCII));
+                            }
+                            out.flush();
+                        } else {
+                            line.append((char) ch);
+                        }
+                    }
+                    c.close();
+                } catch (Throwable ignored) {}
+            }
+        });
+        t3.setDaemon(true);
+        t3.start();
+
+        ObdBrakeClient cli3 = ObdBrakeClient.createForTest(null, null, null, null, port3);
+        cli3.setInParkAtRest(false);
+        cli3.updateAuxVehicleSpeed(50.0f);
+        cli3.configureAuxTelemetryForTest(true, 12, 1, 0L, 0L, 60_000L, 60_000L, 1L);
+        cli3.tryRunLoopbackBridgeSession(port3);
+        srv3.close();
+        t3.join(1000L);
+        int imuAttempts = 0;
+        for (int i = 0; i < run3Cmds.size(); i++) {
+            if ("22F010".equals(run3Cmds.get(i))) imuAttempts++;
+        }
+        eq("v0.11.0 Unsupported aux ECU (730/22F010 NO DATA) auto-disables after exactly 3 strikes",
+                Integer.valueOf(3), Integer.valueOf(imuAttempts));
+
+        // 5. TelemetryRecorder CSV recording, >10s stale expiry, summary report, and clearAfterExport rebase
+        TelemetryRecorder rec = new TelemetryRecorder();
+        BrakeEvaluator.ObdSample obdOn = new BrakeEvaluator.ObdSample(true, "BLE", 10000L, 44, true, false);
+        Elm327BrakeProtocol.ObdAuxSnapshot auxFresh = new Elm327BrakeProtocol.ObdAuxSnapshot(
+                bmsRegen, 9800L, iebAh, 9700L, imu, 9600L);
+        BrakeEvaluator.Snapshot s1 = new BrakeEvaluator.Snapshot(
+                10000L, true, "OBD_REGEN", true, "REGEN_DECEL",
+                Float.valueOf(0.0f), Float.valueOf(48.0f), 1.6f, Float.valueOf(0.0f),
+                Float.valueOf(0.0f), Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(76.0f),
+                obdOn, true, false, BrakeEvaluator.REGEN_LEVEL_3, -1, false, false);
+        rec.record(s1, 1735580000000L, auxFresh);
+
+        // Second row at t=21000ms: BMS & IEB refreshed, IMU stale (age=11400ms > 10s -> blank!)
+        Elm327BrakeProtocol.ObdAuxSnapshot auxStaleImu = new Elm327BrakeProtocol.ObdAuxSnapshot(
+                bms, 20500L, iebPed, 20400L, imu, 9600L);
+        BrakeEvaluator.Snapshot s2 = new BrakeEvaluator.Snapshot(
+                21000L, false, "OFF", false, "OFF",
+                Float.valueOf(0.0f), Float.valueOf(40.0f), 0.0f, Float.valueOf(12.0f),
+                Float.valueOf(0.0f), Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(76.0f),
+                new BrakeEvaluator.ObdSample(true, "BLE", 21000L, 0, false, false),
+                true, false, BrakeEvaluator.REGEN_LEVEL_3, -1, false, false);
+        rec.record(s2, 1735580011000L, auxStaleImu);
+
+        // Third in-flight row at t=21200ms after simulated snapshot of rows 1..2
+        Elm327BrakeProtocol.ObdAuxSnapshot auxRow3 = new Elm327BrakeProtocol.ObdAuxSnapshot(
+                bmsRegen, 21100L, iebAh, 21100L, imu, 21050L);
+        BrakeEvaluator.Snapshot s3 = new BrakeEvaluator.Snapshot(
+                21200L, true, "OBD_REGEN", true, "REGEN_DECEL",
+                Float.valueOf(0.0f), Float.valueOf(38.0f), 1.5f, Float.valueOf(0.0f),
+                Float.valueOf(0.0f), Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Float.valueOf(76.0f),
+                new BrakeEvaluator.ObdSample(true, "BLE", 21200L, 44, true, false),
+                true, false, BrakeEvaluator.REGEN_LEVEL_3, -1, false, false);
+        rec.record(s3, 1735580011200L, auxRow3);
+
+        String csv = rec.toCsvString();
+        String[] csvLines = csv.trim().split("\n");
+        eq("v0.11.0 CSV row 1 writes exact BMS (-49.40kW), IEB (AH=1,hold=1,pedSw=0,cal=754,ped=0), IMU (-190,-367,16)",
+                Boolean.TRUE,
+                Boolean.valueOf(csvLines[1].endsWith(",-49.40,-65.0,18,23,200,1,1,0,754,0,300,-190,-367,16,400")));
+        eq("v0.11.0 CSV row 2 blanks stale IMU (>10s) while keeping fresh BMS and IEB (AH=0,pedSw=1,cal=3117,ped=3660)",
+                Boolean.TRUE,
+                Boolean.valueOf(csvLines[2].endsWith(",1.74,2.3,18,23,500,0,0,1,3117,3660,600,,,,")));
+        String sumBefore = rec.buildSummaryReport(IndicatorConfig.defaults(), "BLE OK", "OK (20Hz)", null);
+        eq("v0.11.0 Summary reports Aux OBD Telemetry coverage (BMS=3, IEB=3 AH ON=2/OFF=1 HoldFlag=2, IMU=2)",
+                Boolean.TRUE,
+                Boolean.valueOf(sumBefore.contains("Aux OBD Telemetry   : BMS=3, IEB=3 (AutoHold ON=2/OFF=1, HoldFlag=2), IMU=2")));
+
+        // Rebase after exporting first 2 rows -> retains row 3 with exact aux counts (BMS=1, IEB=1, IMU=1)
+        int retained = rec.clearAfterExport(2L, "Exported rows 1..2");
+        String sumAfter = rec.buildSummaryReport(IndicatorConfig.defaults(), "BLE OK", "OK (20Hz)", null);
+        String[] afterLines = rec.toCsvString().trim().split("\n");
+        eq("v0.11.0 clearAfterExport retains in-flight row 3 with intact aux-OBD CSV & rebased summary counts",
+                Boolean.TRUE,
+                Boolean.valueOf(retained == 1
+                        && afterLines.length == 2
+                        && afterLines[1].endsWith(",-49.40,-65.0,18,23,100,1,1,0,754,0,100,-190,-367,16,150")
+                        && sumAfter.contains("Aux OBD Telemetry   : BMS=1, IEB=1 (AutoHold ON=1/OFF=0, HoldFlag=1), IMU=1")));
     }
 
     private static void eq(String name, Object expected, Object actual) {

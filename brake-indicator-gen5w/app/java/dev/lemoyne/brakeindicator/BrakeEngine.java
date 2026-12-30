@@ -597,6 +597,7 @@ public final class BrakeEngine {
             updated.put("cloud_allow_lte", Boolean.toString(config.cloudAllowLte));
             updated.put("usb_backup_when_cloud", Boolean.toString(config.usbBackupWhenCloud));
             updated.put("auto_update_model", Boolean.toString(config.autoUpdateModel));
+            updated.put("obd_aux_telemetry", Boolean.toString(config.obdAuxTelemetry));
         }
         IndicatorConfig newCfg = IndicatorConfig.fromMap(updated);
         config = newCfg;
@@ -983,6 +984,7 @@ public final class BrakeEngine {
                             && (speedKmh == null || speedKmh.floatValue() < 0.5f);
                     obdClient.setVehiclePowerOn(powerOn);
                     obdClient.setInParkAtRest(inParkAtRest);
+                    obdClient.updateAuxVehicleSpeed(speedKmh != null ? speedKmh.floatValue() : 0.0f);
                     if (!powerOn) {
                         targetPeriodMs = STANDBY_IDLE_POLL_MS;
                     } else {
@@ -1051,7 +1053,7 @@ public final class BrakeEngine {
                         modelManager.evaluateTick(cfg, input, readings, recorder, tickStartMono);
                 latestSnapshot = snap;
                 if (powerOn || Boolean.FALSE.equals(snap.gearPark)) {
-                    recorder.record(snap, System.currentTimeMillis());
+                    recorder.record(snap, System.currentTimeMillis(), obdClient.getLatestAuxSnapshot());
                 }
 
                 if (powerOn && Boolean.FALSE.equals(snap.gearPark)) {

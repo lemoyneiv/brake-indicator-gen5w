@@ -201,6 +201,19 @@ public final class ObdBrakeClient {
     private volatile float pollHz = 0.0f;
     private volatile BrakeEvaluator.ObdSample latestSample = BrakeEvaluator.ObdSample.disconnected();
 
+    // Interleaved read-only E-GMP aux-OBD ground-truth telemetry (BMS 7E4, IEB 7D1, IMU 730)
+    private volatile boolean auxTelemetryEnabled = true;
+    private volatile float auxContextSpeedKmh = 0.0f;
+    private volatile Elm327BrakeProtocol.ObdAuxSnapshot latestAuxSnapshot =
+            Elm327BrakeProtocol.ObdAuxSnapshot.empty();
+    private volatile int testBridgeMaxReads = 1;
+    private volatile long testAuxMinGapMs = 650L;
+    private volatile int testAuxMinPollsBetween = 3;
+    private volatile long testAuxEdgeQuietMs = 800L;
+    private volatile long testAuxBmsIntervalMs = -1L;
+    private volatile long testAuxIebIntervalMs = -1L;
+    private volatile long testAuxImuIntervalMs = -1L;
+
     // Exclusive read-only UDS 0x22 probe handshake (serialized on active BLE/bridge poll thread)
     private static final class ProbeJob {
         final ProbeTask task;
@@ -485,7 +498,12 @@ public final class ObdBrakeClient {
         boolean changed = (wantEnabled != this.enabled) || (wantPort != this.bridgePort);
         this.enabled = wantEnabled;
         this.bridgePort = wantPort;
+        this.auxTelemetryEnabled = cfg.obdAuxTelemetry;
+        if (!cfg.obdAuxTelemetry) {
+            this.latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
+        }
         if (!wantEnabled) {
+            this.latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
             runAsyncOrInline(new Runnable() {
                 @Override
                 public void run() {
@@ -499,6 +517,40 @@ public final class ObdBrakeClient {
 
     public BrakeEvaluator.ObdSample currentSample() {
         return enabled ? latestSample : BrakeEvaluator.ObdSample.disconnected();
+    }
+
+    public Elm327BrakeProtocol.ObdAuxSnapshot getLatestAuxSnapshot() {
+        return (enabled && auxTelemetryEnabled)
+                ? latestAuxSnapshot
+                : Elm327BrakeProtocol.ObdAuxSnapshot.empty();
+    }
+
+    public boolean isAuxTelemetryEnabled() {
+        return enabled && auxTelemetryEnabled;
+    }
+
+    public void updateAuxVehicleSpeed(float speedKmh) {
+        this.auxContextSpeedKmh = Float.isNaN(speedKmh) || speedKmh < 0.0f ? 0.0f : speedKmh;
+    }
+
+    void configureAuxTelemetryForTest(
+            boolean enabledFlag,
+            int bridgeMaxReads,
+            int minPollsBetween,
+            long minGapMs,
+            long edgeQuietMs,
+            long bmsIntervalMs,
+            long iebIntervalMs,
+            long imuIntervalMs) {
+        this.auxTelemetryEnabled = enabledFlag;
+        this.testBridgeMaxReads = Math.max(1, bridgeMaxReads);
+        this.testAuxMinPollsBetween = Math.max(1, minPollsBetween);
+        this.testAuxMinGapMs = Math.max(0L, minGapMs);
+        this.testAuxEdgeQuietMs = Math.max(0L, edgeQuietMs);
+        this.testAuxBmsIntervalMs = bmsIntervalMs;
+        this.testAuxIebIntervalMs = iebIntervalMs;
+        this.testAuxImuIntervalMs = imuIntervalMs;
+        this.latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
     }
 
     public String getStatusSummary() {
@@ -828,6 +880,7 @@ public final class ObdBrakeClient {
         bleBinding = null;
         if (!bridgeConnected) {
             latestSample = BrakeEvaluator.ObdSample.disconnected();
+            latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
             statusSummary = "Unpaired (127.0.0.1:" + bridgePort + " bridge active if running)";
         }
         runAsyncOrInline(new Runnable() {
@@ -925,6 +978,7 @@ public final class ObdBrakeClient {
         bleBinding = null;
         pollHz = 0.0f;
         latestSample = BrakeEvaluator.ObdSample.disconnected();
+        latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
         statusSummary = status;
         synchronized (blePromptLock) {
             blePromptLock.notifyAll();
@@ -1259,6 +1313,13 @@ public final class ObdBrakeClient {
         int cmdsInWindow = 0;
         long windowStartMs = System.currentTimeMillis();
         long lastBridgeProbeMs = windowStartMs;
+        final AuxPollState auxState = new AuxPollState();
+        final AuxTransport bleAuxTransport = new AuxTransport() {
+            @Override
+            public String sendAuxCommand(String cmd, long timeoutMs) {
+                return sendBleAuxCommandBlocking(cmd, timeoutMs);
+            }
+        };
 
         while (bleConnected && bleBinding != null && enabled && vehiclePowerOn && !stopped.get()) {
             if (maybeRunPendingProbeOnBle()) {
@@ -1303,16 +1364,21 @@ public final class ObdBrakeClient {
             Elm327BrakeProtocol.IgmpBrakeReading reading = Elm327BrakeProtocol.decodeIgmpBrakeResponse(raw);
             if (reading != null) {
                 noDataStreak = 0;
+                long sampleMono = monotonicMs();
+                auxState.onPrimaryBrakeLampRead(reading.brakeLampLit, sampleMono);
                 latestSample = new BrakeEvaluator.ObdSample(
                         true,
                         "BLE",
-                        monotonicMs(),
+                        sampleMono,
                         reading.rawCode,
                         reading.brakeLampLit,
                         reading.pedalBit);
                 statusSummary = "BLE @hmgapi-ble (" + shortName(pairedName, pairedMac) + ")";
+                boolean polledAux = maybePollOneAuxEcu(auxState, bleAuxTransport, sampleMono);
                 notifyListeners();
-                sleepUnlessProbeQueued(15L);
+                if (!polledAux) {
+                    sleepUnlessProbeQueued(15L);
+                }
             } else {
                 noDataStreak++;
                 if (noDataStreak >= 3) {
@@ -1326,6 +1392,7 @@ public final class ObdBrakeClient {
                     }
                     pollHz = 0.2f;
                     latestSample = BrakeEvaluator.ObdSample.disconnected();
+                    latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
                     statusSummary = "BLE Standby (IG OFF)";
                     notifyListeners();
                     sleepUnlessProbeQueued(5000L);
@@ -1337,6 +1404,7 @@ public final class ObdBrakeClient {
         pollHz = 0.0f;
         if (!bridgeConnected) {
             latestSample = BrakeEvaluator.ObdSample.disconnected();
+            latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
         }
         wakeProbeWaiters();
         notifyListeners();
@@ -1448,6 +1516,179 @@ public final class ObdBrakeClient {
         return sendBleCommandInternal(cmd, timeoutMs);
     }
 
+    private String sendBleAuxCommandBlocking(String cmd, long timeoutMs) {
+        if (!Elm327BrakeProtocol.isSafeAuxTelemetryCommand(cmd)) {
+            return null;
+        }
+        return sendBleCommandInternal(cmd, timeoutMs);
+    }
+
+    private interface AuxTransport {
+        String sendAuxCommand(String cmd, long timeoutMs);
+    }
+
+    private static final class AuxPollState {
+        int pollsSinceLastAux = 0;
+        long lastAuxPollMonoMs = 0L;
+        long lastBmsMonoMs = 0L;
+        long lastIebMonoMs = 0L;
+        long lastImuMonoMs = 0L;
+        int bmsFailStreak = 0;
+        int iebFailStreak = 0;
+        int imuFailStreak = 0;
+        boolean hasPrevLampLit = false;
+        boolean prevLampLit = false;
+        long lastLampEdgeMonoMs = 0L;
+
+        void onPrimaryBrakeLampRead(boolean lampLit, long monoMs) {
+            pollsSinceLastAux++;
+            if (hasPrevLampLit && lampLit != prevLampLit) {
+                lastLampEdgeMonoMs = monoMs;
+            }
+            hasPrevLampLit = true;
+            prevLampLit = lampLit;
+        }
+    }
+
+    private boolean hasPendingProbe() {
+        synchronized (probeLock) {
+            return activeProbeJob != null && !activeProbeJob.done;
+        }
+    }
+
+    /**
+     * Interleaves at most ONE strictly allowlisted read-only aux-OBD query ({@code 7E4/220101} BMS,
+     * {@code 7D1/220104} IEB, or {@code 730/22F010} ADAS/IMU) between primary {@code 770/22BC06}
+     * brake-lamp reads, yielding during brake-lamp transitions, 3-strike disabling unsupported ECUs,
+     * and unconditionally restoring {@code ATSH770} + {@code ATCRA778} in {@code finally}.
+     */
+    private boolean maybePollOneAuxEcu(AuxPollState state, AuxTransport transport, long nowMono) {
+        if (!auxTelemetryEnabled || probeRunning || hasPendingProbe() || stopped.get() || !enabled) {
+            return false;
+        }
+        int minPolls = testMode ? testAuxMinPollsBetween : 3;
+        long minGapMs = testMode ? testAuxMinGapMs : 650L;
+        long edgeQuietMs = testMode ? testAuxEdgeQuietMs : 800L;
+        if (state.pollsSinceLastAux < minPolls) {
+            return false;
+        }
+        if (state.lastAuxPollMonoMs > 0L && (nowMono - state.lastAuxPollMonoMs) < minGapMs) {
+            return false;
+        }
+        if (state.lastLampEdgeMonoMs > 0L && (nowMono - state.lastLampEdgeMonoMs) < edgeQuietMs) {
+            return false;
+        }
+
+        boolean parked = inParkAtRest;
+        float spd = auxContextSpeedKmh;
+        boolean moving = !parked && spd >= 1.0f;
+
+        long bmsPeriod = (testMode && testAuxBmsIntervalMs > 0L)
+                ? testAuxBmsIntervalMs
+                : (parked ? 4000L : (moving ? 1250L : 2500L));
+        long iebPeriod = (testMode && testAuxIebIntervalMs > 0L)
+                ? testAuxIebIntervalMs
+                : (parked ? 3500L : (spd < 8.0f ? 1500L : 3000L));
+        long imuPeriod = (testMode && testAuxImuIntervalMs > 0L)
+                ? testAuxImuIntervalMs
+                : 2000L;
+
+        int chosen = 0; // 1 = BMS, 2 = IEB, 3 = IMU
+        long bestOverdue = -1L;
+
+        if (state.bmsFailStreak < 3) {
+            long overdue = state.lastBmsMonoMs <= 0L
+                    ? Long.MAX_VALUE
+                    : ((nowMono - state.lastBmsMonoMs) - bmsPeriod);
+            if (overdue >= 0L && overdue > bestOverdue) {
+                bestOverdue = overdue;
+                chosen = 1;
+            }
+        }
+        if (state.iebFailStreak < 3) {
+            long overdue = state.lastIebMonoMs <= 0L
+                    ? Long.MAX_VALUE
+                    : ((nowMono - state.lastIebMonoMs) - iebPeriod);
+            if (overdue >= 0L && overdue > bestOverdue) {
+                bestOverdue = overdue;
+                chosen = 2;
+            }
+        }
+        if ((moving || (testMode && testAuxImuIntervalMs > 0L)) && state.imuFailStreak < 3) {
+            long overdue = state.lastImuMonoMs <= 0L
+                    ? Long.MAX_VALUE
+                    : ((nowMono - state.lastImuMonoMs) - imuPeriod);
+            if (overdue >= 0L && overdue > bestOverdue) {
+                bestOverdue = overdue;
+                chosen = 3;
+            }
+        }
+        if (chosen == 0) {
+            return false;
+        }
+
+        final String atsh;
+        final String atcra;
+        final String udsCmd;
+        if (chosen == 1) {
+            atsh = "ATSH7E4";
+            atcra = "ATCRA7EC";
+            udsCmd = Elm327BrakeProtocol.CMD_AUX_BMS_220101;
+        } else if (chosen == 2) {
+            atsh = "ATSH7D1";
+            atcra = "ATCRA7D9";
+            udsCmd = Elm327BrakeProtocol.CMD_AUX_IEB_220104;
+        } else {
+            atsh = "ATSH730";
+            atcra = "ATCRA738";
+            udsCmd = Elm327BrakeProtocol.CMD_AUX_IMU_22F010;
+        }
+
+        try {
+            String r1 = transport.sendAuxCommand(atsh, 600L);
+            String r2 = r1 != null ? transport.sendAuxCommand(atcra, 600L) : null;
+            String raw = r2 != null ? transport.sendAuxCommand(udsCmd, 750L) : null;
+            long doneMono = monotonicMs();
+            if (chosen == 1) {
+                state.lastBmsMonoMs = doneMono;
+                Elm327BrakeProtocol.AuxBmsReading bms = Elm327BrakeProtocol.decodeBms220101(raw);
+                if (bms != null) {
+                    state.bmsFailStreak = 0;
+                    latestAuxSnapshot = latestAuxSnapshot.withBms(bms, doneMono);
+                } else {
+                    state.bmsFailStreak++;
+                }
+            } else if (chosen == 2) {
+                state.lastIebMonoMs = doneMono;
+                Elm327BrakeProtocol.AuxIebReading ieb = Elm327BrakeProtocol.decodeIeb220104(raw);
+                if (ieb != null) {
+                    state.iebFailStreak = 0;
+                    latestAuxSnapshot = latestAuxSnapshot.withIeb(ieb, doneMono);
+                } else {
+                    state.iebFailStreak++;
+                }
+            } else {
+                state.lastImuMonoMs = doneMono;
+                Elm327BrakeProtocol.AuxImuReading imu = Elm327BrakeProtocol.decodeImu22F010(raw);
+                if (imu != null) {
+                    state.imuFailStreak = 0;
+                    latestAuxSnapshot = latestAuxSnapshot.withImu(imu, doneMono);
+                } else {
+                    state.imuFailStreak++;
+                }
+            }
+        } finally {
+            try {
+                transport.sendAuxCommand("ATSH770", 600L);
+                transport.sendAuxCommand("ATCRA778", 600L);
+            } catch (Throwable ignored) {
+            }
+            state.pollsSinceLastAux = 0;
+            state.lastAuxPollMonoMs = monotonicMs();
+        }
+        return true;
+    }
+
     private String sendBleCommandInternal(String cmd, long timeoutMs) {
         Elm327BrakeProtocol.GattBinding b = bleBinding;
         String mac = pairedMac;
@@ -1515,16 +1756,16 @@ public final class ObdBrakeClient {
      * and polls `22BC06`. Publicly accessible for deterministic unit tests.
      */
     public boolean tryRunLoopbackBridgeSession(int port) {
-        Socket sock = new Socket();
+        final Socket sock = new Socket();
         try {
             InetAddress loopback = InetAddress.getByName("127.0.0.1");
             sock.connect(new InetSocketAddress(loopback, port), 350);
             sock.setTcpNoDelay(true);
             sock.setSoTimeout(1200);
 
-            InputStream in = sock.getInputStream();
-            OutputStream out = sock.getOutputStream();
-            Elm327BrakeProtocol.PromptBuffer promptBuf = new Elm327BrakeProtocol.PromptBuffer();
+            final InputStream in = sock.getInputStream();
+            final OutputStream out = sock.getOutputStream();
+            final Elm327BrakeProtocol.PromptBuffer promptBuf = new Elm327BrakeProtocol.PromptBuffer();
 
             // Verify live ELM327 response before claiming bridge session
             String ver = sendSocketElmCommand(in, out, promptBuf, "ATI", 1000L);
@@ -1553,7 +1794,15 @@ public final class ObdBrakeClient {
 
             int noDataStreak = 0;
             int cmdsInWindow = 0;
+            int validReads = 0;
             long windowStartMs = System.currentTimeMillis();
+            final AuxPollState auxState = new AuxPollState();
+            final AuxTransport bridgeAuxTransport = new AuxTransport() {
+                @Override
+                public String sendAuxCommand(String cmd, long timeoutMs) {
+                    return sendSocketAuxCommand(in, out, promptBuf, sock, cmd, timeoutMs);
+                }
+            };
 
             while (enabled && !stopped.get() && !sock.isClosed()) {
                 if (maybeRunPendingProbeOnBridge(in, out, promptBuf, sock)) {
@@ -1575,24 +1824,31 @@ public final class ObdBrakeClient {
                 Elm327BrakeProtocol.IgmpBrakeReading reading = Elm327BrakeProtocol.decodeIgmpBrakeResponse(raw);
                 if (reading != null) {
                     noDataStreak = 0;
+                    validReads++;
+                    long sampleMono = monotonicMs();
+                    auxState.onPrimaryBrakeLampRead(reading.brakeLampLit, sampleMono);
                     latestSample = new BrakeEvaluator.ObdSample(
                             true,
                             "BRIDGE",
-                            monotonicMs(),
+                            sampleMono,
                             reading.rawCode,
                             reading.brakeLampLit,
                             reading.pedalBit);
                     statusSummary = "Bridge 127.0.0.1:" + port;
+                    boolean polledAux = maybePollOneAuxEcu(auxState, bridgeAuxTransport, sampleMono);
                     notifyListeners();
-                    if (testMode) {
+                    if (testMode && validReads >= testBridgeMaxReads) {
                         return true;
                     }
-                    sleepUnlessProbeQueued(20L);
+                    if (!polledAux) {
+                        sleepUnlessProbeQueued(testMode ? 2L : 20L);
+                    }
                 } else {
                     noDataStreak++;
                     if (noDataStreak >= 3) {
                         pollHz = 0.2f;
                         latestSample = BrakeEvaluator.ObdSample.disconnected();
+                        latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
                         statusSummary = "Bridge Standby (IG OFF / No BLE)";
                         notifyListeners();
                         if (testMode) {
@@ -1615,6 +1871,7 @@ public final class ObdBrakeClient {
             pollHz = 0.0f;
             if (!testMode && !bleConnected) {
                 latestSample = BrakeEvaluator.ObdSample.disconnected();
+                latestAuxSnapshot = Elm327BrakeProtocol.ObdAuxSnapshot.empty();
             }
             try { sock.close(); } catch (Throwable ignored) {}
             wakeProbeWaiters();
@@ -1687,6 +1944,34 @@ public final class ObdBrakeClient {
             return null;
         } catch (IOException ioe) {
             return null;
+        }
+    }
+
+    private static String sendSocketAuxCommand(
+            InputStream in,
+            OutputStream out,
+            Elm327BrakeProtocol.PromptBuffer promptBuf,
+            Socket sock,
+            String cmd,
+            long timeoutMs) {
+        if (!Elm327BrakeProtocol.isSafeAuxTelemetryCommand(cmd) || sock.isClosed()) {
+            return null;
+        }
+        try {
+            int soMs = (int) Math.max(400L, Math.min(1200L, timeoutMs));
+            sock.setSoTimeout(soMs);
+            return sendSocketCommandInternal(in, out, promptBuf, cmd, timeoutMs);
+        } catch (SocketTimeoutException ste) {
+            return null;
+        } catch (IOException ioe) {
+            return null;
+        } finally {
+            try {
+                if (!sock.isClosed()) {
+                    sock.setSoTimeout(1200);
+                }
+            } catch (Throwable ignored) {
+            }
         }
     }
 

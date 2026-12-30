@@ -61,6 +61,14 @@ public final class Elm327BrakeProtocol {
     public static final String CMD_IGMP_BRAKE_LAMP = "22BC06";
     public static final int IGMP_RX_CAN_ID = 0x778;
 
+    // Interleaved read-only E-GMP aux-OBD ground-truth telemetry (BMS, IEB, ADAS/IMU)
+    public static final String CMD_AUX_BMS_220101 = "220101";
+    public static final String CMD_AUX_IEB_220104 = "220104";
+    public static final String CMD_AUX_IMU_22F010 = "22F010";
+    public static final int AUX_BMS_RX_CAN_ID = 0x7EC;
+    public static final int AUX_IEB_RX_CAN_ID = 0x7D9;
+    public static final int AUX_IMU_RX_CAN_ID = 0x738;
+
     private static final String[] KNOWN_OBD_NAME_TOKENS = {
         "obdcheck",
         "veepeak",
@@ -148,6 +156,137 @@ public final class Elm327BrakeProtocol {
             this.brakeLampLit = brakeLampLit;
             this.pedalBit = pedalBit;
             this.rawPayloadHex = rawPayloadHex == null ? "" : rawPayloadHex;
+        }
+    }
+
+    /**
+     * Decoded Hyundai/Kia E-GMP BMS ({@code 7E4 -> 7EC}, UDS {@code 22 0101}) HV traction telemetry.
+     * Verified against 2022-2025 Ioniq 5/6 & EV6 real-vehicle captures (62-byte payload):
+     * - {@code hvCurrentA}: {@code s16be(payload[13..14]) / 10.0f} ({@code +} discharge, {@code -} HV regen)
+     * - {@code hvVoltageV}: {@code u16be(payload[15..16]) / 10.0f}
+     * - {@code hvPowerKw}: {@code (hvCurrentA * hvVoltageV) / 1000.0f}
+     * - {@code motor1Rpm}: {@code s16be(payload[56..57])}, {@code motor2Rpm}: {@code s16be(payload[58..59])}
+     */
+    public static final class AuxBmsReading {
+        public final float hvCurrentA;
+        public final float hvVoltageV;
+        public final float hvPowerKw;
+        public final int motor1Rpm;
+        public final int motor2Rpm;
+
+        public AuxBmsReading(float hvCurrentA, float hvVoltageV, float hvPowerKw, int motor1Rpm, int motor2Rpm) {
+            this.hvCurrentA = hvCurrentA;
+            this.hvVoltageV = hvVoltageV;
+            this.hvPowerKw = hvPowerKw;
+            this.motor1Rpm = motor1Rpm;
+            this.motor2Rpm = motor2Rpm;
+        }
+    }
+
+    /**
+     * Decoded Hyundai/Kia E-GMP IEB ({@code 7D1 -> 7D9}, UDS {@code 22 0104}) hydraulic & Auto-Hold state.
+     * Verified against live Ioniq 5 UDS captures (46-byte payload):
+     * - {@code caliperPressureRaw}: {@code u16be(payload[19..20])} (clamped caliper pressure, stays non-zero during Auto-Hold)
+     * - {@code autoHoldArmed}: {@code (payload[25] & 0x02) != 0} ({@code 0xF0} vs {@code 0xF2})
+     * - {@code pedalSwitchFlag}: {@code (payload[26] & 0x04) != 0} ({@code 0xF4} pressed vs {@code 0xF0} lifted)
+     * - {@code standstillHoldFlag}: {@code (payload[27] & 0x01) != 0} ({@code 0xFC} vs {@code 0xFD} raw IEB standstill-hold flag)
+     * - {@code pedalPressureRaw}: {@code u16be(payload[41..42])} ({@code 0} when foot lifted under Auto-Hold)
+     */
+    public static final class AuxIebReading {
+        public final boolean autoHoldArmed;
+        public final boolean standstillHoldFlag;
+        public final boolean pedalSwitchFlag;
+        public final int caliperPressureRaw;
+        public final int pedalPressureRaw;
+
+        public AuxIebReading(
+                boolean autoHoldArmed,
+                boolean standstillHoldFlag,
+                boolean pedalSwitchFlag,
+                int caliperPressureRaw,
+                int pedalPressureRaw) {
+            this.autoHoldArmed = autoHoldArmed;
+            this.standstillHoldFlag = standstillHoldFlag;
+            this.pedalSwitchFlag = pedalSwitchFlag;
+            this.caliperPressureRaw = caliperPressureRaw;
+            this.pedalPressureRaw = pedalPressureRaw;
+        }
+    }
+
+    /**
+     * Decoded Hyundai/Kia E-GMP ADAS/IMU ({@code 730 -> 738}, UDS {@code 22 F010}) 3-axis raw inertial channels.
+     * Verified against live Ioniq 5 UDS captures (34-byte payload):
+     * - {@code axRaw}: {@code u16le(payload[17..18]) - 32768}
+     * - {@code ayRaw}: {@code u16le(payload[19..20]) - 32768}
+     * - {@code azRaw}: {@code u16le(payload[21..22]) - 32768}
+     */
+    public static final class AuxImuReading {
+        public final int axRaw;
+        public final int ayRaw;
+        public final int azRaw;
+
+        public AuxImuReading(int axRaw, int ayRaw, int azRaw) {
+            this.axRaw = axRaw;
+            this.ayRaw = ayRaw;
+            this.azRaw = azRaw;
+        }
+    }
+
+    /**
+     * Immutable container holding the latest interleaved aux-OBD ground-truth readings and their
+     * monotonic timestamps. Recorded to CSV telemetry only; never consumed by {@link BrakeModel}.
+     */
+    public static final class ObdAuxSnapshot {
+        private static final ObdAuxSnapshot EMPTY = new ObdAuxSnapshot(null, -1L, null, -1L, null, -1L);
+
+        public final AuxBmsReading bms;
+        public final long bmsMonoMs;
+        public final AuxIebReading ieb;
+        public final long iebMonoMs;
+        public final AuxImuReading imu;
+        public final long imuMonoMs;
+
+        public ObdAuxSnapshot(
+                AuxBmsReading bms,
+                long bmsMonoMs,
+                AuxIebReading ieb,
+                long iebMonoMs,
+                AuxImuReading imu,
+                long imuMonoMs) {
+            this.bms = bms;
+            this.bmsMonoMs = bmsMonoMs;
+            this.ieb = ieb;
+            this.iebMonoMs = iebMonoMs;
+            this.imu = imu;
+            this.imuMonoMs = imuMonoMs;
+        }
+
+        public static ObdAuxSnapshot empty() {
+            return EMPTY;
+        }
+
+        public ObdAuxSnapshot withBms(AuxBmsReading nextBms, long monoMs) {
+            return new ObdAuxSnapshot(nextBms, monoMs, ieb, iebMonoMs, imu, imuMonoMs);
+        }
+
+        public ObdAuxSnapshot withIeb(AuxIebReading nextIeb, long monoMs) {
+            return new ObdAuxSnapshot(bms, bmsMonoMs, nextIeb, monoMs, imu, imuMonoMs);
+        }
+
+        public ObdAuxSnapshot withImu(AuxImuReading nextImu, long monoMs) {
+            return new ObdAuxSnapshot(bms, bmsMonoMs, ieb, iebMonoMs, nextImu, monoMs);
+        }
+
+        public long bmsAgeMsAt(long nowMonoMs) {
+            return (bms == null || bmsMonoMs <= 0L) ? -1L : Math.max(0L, nowMonoMs - bmsMonoMs);
+        }
+
+        public long iebAgeMsAt(long nowMonoMs) {
+            return (ieb == null || iebMonoMs <= 0L) ? -1L : Math.max(0L, nowMonoMs - iebMonoMs);
+        }
+
+        public long imuAgeMsAt(long nowMonoMs) {
+            return (imu == null || imuMonoMs <= 0L) ? -1L : Math.max(0L, nowMonoMs - imuMonoMs);
         }
     }
 
@@ -373,6 +512,29 @@ public final class Elm327BrakeProtocol {
             return true;
         }
         return CMD_IGMP_BRAKE_LAMP.equals(norm);
+    }
+
+    /**
+     * Strict read-only allowlist for background interleaved aux-OBD ground-truth telemetry.
+     * Permits ONLY the 3 verified E-GMP UDS {@code 0x22} reads (BMS {@code 7E4/220101},
+     * IEB {@code 7D1/220104}, ADAS/IMU {@code 730/22F010}), their exact {@code ATSH}/{@code ATCRA}
+     * selectors, and {@code ATSH770}/{@code ATCRA778} restoration. Blocks VIN, writes, sessions,
+     * routines, KWP {@code 0x21}, resets, and all other commands.
+     */
+    public static boolean isSafeAuxTelemetryCommand(String cmd) {
+        if (cmd == null) return false;
+        String norm = stripSpacesUpper(cmd);
+        return "ATSH7E4".equals(norm)
+                || "ATCRA7EC".equals(norm)
+                || CMD_AUX_BMS_220101.equals(norm)
+                || "ATSH7D1".equals(norm)
+                || "ATCRA7D9".equals(norm)
+                || CMD_AUX_IEB_220104.equals(norm)
+                || "ATSH730".equals(norm)
+                || "ATCRA738".equals(norm)
+                || CMD_AUX_IMU_22F010.equals(norm)
+                || "ATSH770".equals(norm)
+                || "ATCRA778".equals(norm);
     }
 
     /**
@@ -692,6 +854,60 @@ public final class Elm327BrakeProtocol {
             return new IgmpBrakeReading(rawCode, lit, pedalBit, bytesToHex(u));
         }
         return null;
+    }
+
+    /**
+     * Decodes a raw ELM327 response to E-GMP BMS {@code 7E4 -> 7EC / 220101}, returning
+     * {@code null} on timeout, NRC, asleep {@code 0xAA} padding, or truncated payload.
+     */
+    public static AuxBmsReading decodeBms220101(String rawResponse) {
+        Uds22Result res = decodeUds22Response(rawResponse, AUX_BMS_RX_CAN_ID, 0x0101);
+        if (res.kind != Uds22Result.Kind.POSITIVE || res.payload == null || res.payload.length < 60) {
+            return null;
+        }
+        byte[] u = res.payload;
+        int curRaw = (short) (((u[13] & 0xFF) << 8) | (u[14] & 0xFF));
+        int voltRaw = ((u[15] & 0xFF) << 8) | (u[16] & 0xFF);
+        float hvCurrentA = curRaw / 10.0f;
+        float hvVoltageV = voltRaw / 10.0f;
+        float hvPowerKw = (hvCurrentA * hvVoltageV) / 1000.0f;
+        int motor1Rpm = (short) (((u[56] & 0xFF) << 8) | (u[57] & 0xFF));
+        int motor2Rpm = (short) (((u[58] & 0xFF) << 8) | (u[59] & 0xFF));
+        return new AuxBmsReading(hvCurrentA, hvVoltageV, hvPowerKw, motor1Rpm, motor2Rpm);
+    }
+
+    /**
+     * Decodes a raw ELM327 response to E-GMP IEB {@code 7D1 -> 7D9 / 220104}, returning
+     * {@code null} on timeout, NRC, asleep {@code 0xAA} padding, or truncated payload.
+     */
+    public static AuxIebReading decodeIeb220104(String rawResponse) {
+        Uds22Result res = decodeUds22Response(rawResponse, AUX_IEB_RX_CAN_ID, 0x0104);
+        if (res.kind != Uds22Result.Kind.POSITIVE || res.payload == null || res.payload.length < 43) {
+            return null;
+        }
+        byte[] u = res.payload;
+        int caliperRaw = ((u[19] & 0xFF) << 8) | (u[20] & 0xFF);
+        boolean autoHoldArmed = (u[25] & 0x02) != 0;
+        boolean pedalSwitch = (u[26] & 0x04) != 0;
+        boolean standstillHoldFlag = (u[27] & 0x01) != 0;
+        int pedalRaw = ((u[41] & 0xFF) << 8) | (u[42] & 0xFF);
+        return new AuxIebReading(autoHoldArmed, standstillHoldFlag, pedalSwitch, caliperRaw, pedalRaw);
+    }
+
+    /**
+     * Decodes a raw ELM327 response to E-GMP ADAS/IMU {@code 730 -> 738 / 22F010}, returning
+     * {@code null} on timeout, NRC, asleep {@code 0xAA} padding, or truncated payload.
+     */
+    public static AuxImuReading decodeImu22F010(String rawResponse) {
+        Uds22Result res = decodeUds22Response(rawResponse, AUX_IMU_RX_CAN_ID, 0xF010);
+        if (res.kind != Uds22Result.Kind.POSITIVE || res.payload == null || res.payload.length < 23) {
+            return null;
+        }
+        byte[] u = res.payload;
+        int axRaw = (((u[18] & 0xFF) << 8) | (u[17] & 0xFF)) - 32768;
+        int ayRaw = (((u[20] & 0xFF) << 8) | (u[19] & 0xFF)) - 32768;
+        int azRaw = (((u[22] & 0xFF) << 8) | (u[21] & 0xFF)) - 32768;
+        return new AuxImuReading(axRaw, ayRaw, azRaw);
     }
 
     private static final class MultiFrameBuilder {

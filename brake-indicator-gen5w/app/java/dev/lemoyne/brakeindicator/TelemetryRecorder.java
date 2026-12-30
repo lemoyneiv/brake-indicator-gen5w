@@ -60,6 +60,15 @@ public final class TelemetryRecorder {
     private static final byte TRANS_BLE    = 1;
     private static final byte TRANS_BRIDGE = 2;
 
+    // Bitflags packed into auxFlags[idx] for interleaved read-only aux-OBD telemetry (v0.11.0)
+    private static final long MAX_AUX_RECORD_AGE_MS = 10_000L;
+    private static final int AUX_FLAG_HAS_BMS        = 1 << 0;
+    private static final int AUX_FLAG_HAS_IEB        = 1 << 1;
+    private static final int AUX_FLAG_IEB_AUTOHOLD   = 1 << 2;
+    private static final int AUX_FLAG_IEB_STANDSTILL = 1 << 3;
+    private static final int AUX_FLAG_IEB_PEDAL_SW   = 1 << 4;
+    private static final int AUX_FLAG_HAS_IMU        = 1 << 5;
+
     /**
      * Immutable snapshot of driver-confirmed ground-truth regen mode and console Auto-Hold state.
      * Never fed into {@link BrakeModel#evaluate} so live model predictions remain uncontaminated.
@@ -333,6 +342,21 @@ public final class TelemetryRecorder {
     private final short[] driverGtMeta = new short[CAPACITY];
     private final short[] driverGtAgeSec = new short[CAPACITY];
 
+    // Zero-allocation primitive arrays for interleaved read-only aux-OBD ground truth (~1.18 MB)
+    private final byte[] auxFlags = new byte[CAPACITY];
+    private final float[] auxHvPowerKw = new float[CAPACITY];
+    private final float[] auxHvCurrentA = new float[CAPACITY];
+    private final short[] auxMotor1Rpm = new short[CAPACITY];
+    private final short[] auxMotor2Rpm = new short[CAPACITY];
+    private final short[] auxBmsAgeMs = new short[CAPACITY];
+    private final int[] auxIebCaliperRaw = new int[CAPACITY];
+    private final int[] auxIebPedalRaw = new int[CAPACITY];
+    private final short[] auxIebAgeMs = new short[CAPACITY];
+    private final short[] auxImuAxRaw = new short[CAPACITY];
+    private final short[] auxImuAyRaw = new short[CAPACITY];
+    private final short[] auxImuAzRaw = new short[CAPACITY];
+    private final short[] auxImuAgeMs = new short[CAPACITY];
+
     private int head;
     private int size;
     private long totalRecordedRows;
@@ -350,7 +374,7 @@ public final class TelemetryRecorder {
     private boolean driverRegenLeftForeground;
     private boolean sawOutOfParkSinceRegenTap;
 
-    // Confusion matrix, lag, & driver ground-truth accuracy tracking
+    // Confusion matrix, lag, driver ground-truth, & aux-OBD coverage tracking
     private long scoredSamples;
     private long tp;
     private long fp;
@@ -368,6 +392,12 @@ public final class TelemetryRecorder {
     private long gtCarryMatchedSamples;
     private long gtAutoHoldOnTicks;
     private long gtAutoHoldOffTicks;
+    private long auxBmsRows;
+    private long auxIebRows;
+    private long auxIebAutoHoldOnRows;
+    private long auxIebAutoHoldOffRows;
+    private long auxIebStandstillHoldRows;
+    private long auxImuRows;
 
     private boolean prevStateValid;
     private boolean prevModelLit;
@@ -491,6 +521,32 @@ public final class TelemetryRecorder {
         gtCarryMatchedSamples = 0L;
         gtAutoHoldOnTicks = 0L;
         gtAutoHoldOffTicks = 0L;
+        auxBmsRows = 0L;
+        auxIebRows = 0L;
+        auxIebAutoHoldOnRows = 0L;
+        auxIebAutoHoldOffRows = 0L;
+        auxIebStandstillHoldRows = 0L;
+        auxImuRows = 0L;
+    }
+
+    private void accumulateAuxScoreForRow(int af) {
+        if ((af & AUX_FLAG_HAS_BMS) != 0) {
+            auxBmsRows++;
+        }
+        if ((af & AUX_FLAG_HAS_IEB) != 0) {
+            auxIebRows++;
+            if ((af & AUX_FLAG_IEB_AUTOHOLD) != 0) {
+                auxIebAutoHoldOnRows++;
+            } else {
+                auxIebAutoHoldOffRows++;
+            }
+            if ((af & AUX_FLAG_IEB_STANDSTILL) != 0) {
+                auxIebStandstillHoldRows++;
+            }
+        }
+        if ((af & AUX_FLAG_HAS_IMU) != 0) {
+            auxImuRows++;
+        }
     }
 
     private boolean hasActiveRegenGt() {
@@ -768,6 +824,7 @@ public final class TelemetryRecorder {
                 rawCodeCounts.put(key, Long.valueOf(prev == null ? 1L : prev.longValue() + 1L));
             }
             accumulateGtScoreForRow(f, k, meta, inferredRegen[idx]);
+            accumulateAuxScoreForRow(auxFlags[idx] & 0xFF);
         }
         int lastIdx = (head + keep - 1) % CAPACITY;
         int lf = flags[lastIdx] & 0xFF;
@@ -797,6 +854,13 @@ public final class TelemetryRecorder {
     }
 
     public synchronized void record(BrakeEvaluator.Snapshot snap, long currentWallTimeMs) {
+        record(snap, currentWallTimeMs, null);
+    }
+
+    public synchronized void record(
+            BrakeEvaluator.Snapshot snap,
+            long currentWallTimeMs,
+            Elm327BrakeProtocol.ObdAuxSnapshot aux) {
         if (snap == null) return;
         long now = snap.timestampMs;
         if (startElapsedMs < 0L) {
@@ -952,8 +1016,71 @@ public final class TelemetryRecorder {
         driverGtAgeSec[idx] = gtAgeSecVal;
         accumulateGtScoreForRow(f, known, metaShort, infRegByte);
 
+        int af = 0;
+        if (aux != null) {
+            if (aux.bms != null) {
+                long bmsAge = aux.bmsAgeMsAt(now);
+                if (bmsAge >= 0L && bmsAge <= MAX_AUX_RECORD_AGE_MS) {
+                    af |= AUX_FLAG_HAS_BMS;
+                    auxHvPowerKw[idx] = aux.bms.hvPowerKw;
+                    auxHvCurrentA[idx] = aux.bms.hvCurrentA;
+                    auxMotor1Rpm[idx] = clampShort(aux.bms.motor1Rpm);
+                    auxMotor2Rpm[idx] = clampShort(aux.bms.motor2Rpm);
+                    auxBmsAgeMs[idx] = (short) Math.min(32000L, bmsAge);
+                }
+            }
+            if (aux.ieb != null) {
+                long iebAge = aux.iebAgeMsAt(now);
+                if (iebAge >= 0L && iebAge <= MAX_AUX_RECORD_AGE_MS) {
+                    af |= AUX_FLAG_HAS_IEB;
+                    if (aux.ieb.autoHoldArmed) af |= AUX_FLAG_IEB_AUTOHOLD;
+                    if (aux.ieb.standstillHoldFlag) af |= AUX_FLAG_IEB_STANDSTILL;
+                    if (aux.ieb.pedalSwitchFlag) af |= AUX_FLAG_IEB_PEDAL_SW;
+                    auxIebCaliperRaw[idx] = aux.ieb.caliperPressureRaw;
+                    auxIebPedalRaw[idx] = aux.ieb.pedalPressureRaw;
+                    auxIebAgeMs[idx] = (short) Math.min(32000L, iebAge);
+                }
+            }
+            if (aux.imu != null) {
+                long imuAge = aux.imuAgeMsAt(now);
+                if (imuAge >= 0L && imuAge <= MAX_AUX_RECORD_AGE_MS) {
+                    af |= AUX_FLAG_HAS_IMU;
+                    auxImuAxRaw[idx] = clampShort(aux.imu.axRaw);
+                    auxImuAyRaw[idx] = clampShort(aux.imu.ayRaw);
+                    auxImuAzRaw[idx] = clampShort(aux.imu.azRaw);
+                    auxImuAgeMs[idx] = (short) Math.min(32000L, imuAge);
+                }
+            }
+        }
+        if ((af & AUX_FLAG_HAS_BMS) == 0) {
+            auxHvPowerKw[idx] = Float.NaN;
+            auxHvCurrentA[idx] = Float.NaN;
+            auxMotor1Rpm[idx] = 0;
+            auxMotor2Rpm[idx] = 0;
+            auxBmsAgeMs[idx] = -1;
+        }
+        if ((af & AUX_FLAG_HAS_IEB) == 0) {
+            auxIebCaliperRaw[idx] = -1;
+            auxIebPedalRaw[idx] = -1;
+            auxIebAgeMs[idx] = -1;
+        }
+        if ((af & AUX_FLAG_HAS_IMU) == 0) {
+            auxImuAxRaw[idx] = 0;
+            auxImuAyRaw[idx] = 0;
+            auxImuAzRaw[idx] = 0;
+            auxImuAgeMs[idx] = -1;
+        }
+        auxFlags[idx] = (byte) af;
+        accumulateAuxScoreForRow(af);
+
         lastStoredElapsedMs = relMs;
         totalRecordedRows++;
+    }
+
+    private static short clampShort(int v) {
+        if (v < Short.MIN_VALUE) return Short.MIN_VALUE;
+        if (v > Short.MAX_VALUE) return Short.MAX_VALUE;
+        return (short) v;
     }
 
     private void accumulateGtScoreForRow(int f, int known, short metaShort, byte infRegByte) {
@@ -1215,13 +1342,16 @@ public final class TelemetryRecorder {
     }
 
     public synchronized String toCsvString() {
-        StringBuilder sb = new StringBuilder(Math.max(320, size * 116));
+        StringBuilder sb = new StringBuilder(Math.max(480, size * 168));
         sb.append("elapsed_ms,wall_iso,hmg_speed_kmh,hmg_decel_mps2,hmg_brake_pressure,")
           .append("hmg_pedal_accel,hmg_steering_deg,hmg_gear_park,hmg_parking_brake,hmg_moving,")
           .append("hmg_hv_soc,model_lit,model_source,icon_lit,obd_connected,obd_transport,")
           .append("obd_age_ms,obd_lamp_raw,obd_lamp_lit,obd_pedal_bit,inferred_regen_level,hev_regen_raw,")
           .append("inferred_auto_regen,inferred_scc,driver_regen_level,driver_auto_regen,")
-          .append("driver_scc,driver_autohold,driver_gt_age_s,ui_focused\n");
+          .append("driver_scc,driver_autohold,driver_gt_age_s,ui_focused,")
+          .append("obd_hv_power_kw,obd_hv_current_a,obd_motor1_rpm,obd_motor2_rpm,obd_bms_age_ms,")
+          .append("obd_ieb_autohold,obd_ieb_standstill_hold,obd_ieb_pedal_sw,obd_ieb_caliper_raw,obd_ieb_pedal_raw,obd_ieb_age_ms,")
+          .append("obd_imu_ax_raw,obd_imu_ay_raw,obd_imu_az_raw,obd_imu_age_ms\n");
 
         SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US);
         Date d = new Date();
@@ -1239,6 +1369,10 @@ public final class TelemetryRecorder {
             boolean hasRegenGt = (meta & GT_META_HAS_REGEN_GT) != 0;
             int regCode = meta & GT_REGEN_CODE_MASK;
             int ahCode = (meta & GT_AUTOHOLD_MASK) >>> GT_AUTOHOLD_SHIFT;
+            int af = auxFlags[idx] & 0xFF;
+            boolean hasBms = (af & AUX_FLAG_HAS_BMS) != 0;
+            boolean hasIeb = (af & AUX_FLAG_HAS_IEB) != 0;
+            boolean hasImu = (af & AUX_FLAG_HAS_IMU) != 0;
 
             d.setTime(wallTimeMs[idx]);
             sb.append(elapsedMs[idx]).append(',')
@@ -1270,7 +1404,22 @@ public final class TelemetryRecorder {
               .append(hasRegenGt ? ((meta & GT_META_DRIVER_SCC) != 0 ? "1" : "0") : "").append(',')
               .append(ahCode == 2 ? "1" : (ahCode == 1 ? "0" : "")).append(',')
               .append(hasRegenGt && gtAgeSec >= 0 ? Integer.toString(gtAgeSec) : "").append(',')
-              .append((meta & GT_META_UI_FOCUSED) != 0 ? '1' : '0').append('\n');
+              .append((meta & GT_META_UI_FOCUSED) != 0 ? '1' : '0').append(',')
+              .append(hasBms ? csvFloat(auxHvPowerKw[idx], "%.2f") : "").append(',')
+              .append(hasBms ? csvFloat(auxHvCurrentA[idx], "%.1f") : "").append(',')
+              .append(hasBms ? Integer.toString(auxMotor1Rpm[idx]) : "").append(',')
+              .append(hasBms ? Integer.toString(auxMotor2Rpm[idx]) : "").append(',')
+              .append(hasBms && auxBmsAgeMs[idx] >= 0 ? Integer.toString(auxBmsAgeMs[idx]) : "").append(',')
+              .append(hasIeb ? ((af & AUX_FLAG_IEB_AUTOHOLD) != 0 ? "1" : "0") : "").append(',')
+              .append(hasIeb ? ((af & AUX_FLAG_IEB_STANDSTILL) != 0 ? "1" : "0") : "").append(',')
+              .append(hasIeb ? ((af & AUX_FLAG_IEB_PEDAL_SW) != 0 ? "1" : "0") : "").append(',')
+              .append(hasIeb && auxIebCaliperRaw[idx] >= 0 ? Integer.toString(auxIebCaliperRaw[idx]) : "").append(',')
+              .append(hasIeb && auxIebPedalRaw[idx] >= 0 ? Integer.toString(auxIebPedalRaw[idx]) : "").append(',')
+              .append(hasIeb && auxIebAgeMs[idx] >= 0 ? Integer.toString(auxIebAgeMs[idx]) : "").append(',')
+              .append(hasImu ? Integer.toString(auxImuAxRaw[idx]) : "").append(',')
+              .append(hasImu ? Integer.toString(auxImuAyRaw[idx]) : "").append(',')
+              .append(hasImu ? Integer.toString(auxImuAzRaw[idx]) : "").append(',')
+              .append(hasImu && auxImuAgeMs[idx] >= 0 ? Integer.toString(auxImuAgeMs[idx]) : "").append('\n');
         }
         return sb.toString();
     }
@@ -1308,8 +1457,8 @@ public final class TelemetryRecorder {
             String hevProbeCompactSummary,
             String exportTriggerLabel) {
         ScoreSnapshot sc = scoreSnapshot();
-        StringBuilder sb = new StringBuilder(2800);
-        sb.append("=== Brake Light Indicator v0.10.8 Calibration Summary ===\n");
+        StringBuilder sb = new StringBuilder(3000);
+        sb.append("=== Brake Light Indicator v0.11.0 Calibration Summary ===\n");
         sb.append("Export Time         : ")
           .append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(new Date()))
           .append('\n');
@@ -1318,7 +1467,8 @@ public final class TelemetryRecorder {
         }
         sb.append("Active Brake Model  : ").append(activeModelSummary).append('\n');
         if (cfg != null) {
-            sb.append("OBD Mode            : ").append(cfg.obdMode.wireValue).append('\n');
+            sb.append("OBD Mode            : ").append(cfg.obdMode.wireValue)
+              .append(" (auxTelemetry=").append(cfg.obdAuxTelemetry).append(")\n");
             sb.append("HMG-API Model Mode  : ").append(cfg.signalMode.name()).append('\n');
             sb.append("Thresholds          : pressure=").append(cfg.pressureThreshold)
               .append(", decel=").append(cfg.decelThresholdMps2).append(" m/s^2")
@@ -1370,6 +1520,12 @@ public final class TelemetryRecorder {
             }
             sb.append('\n');
         }
+        sb.append("Aux OBD Telemetry   : BMS=").append(auxBmsRows)
+          .append(", IEB=").append(auxIebRows)
+          .append(" (AutoHold ON=").append(auxIebAutoHoldOnRows)
+          .append("/OFF=").append(auxIebAutoHoldOffRows)
+          .append(", HoldFlag=").append(auxIebStandstillHoldRows)
+          .append("), IMU=").append(auxImuRows).append('\n');
 
         sb.append("\n--- Model Regen Inference vs Driver Ground Truth ---\n");
         sb.append("High-Conf Regen Acc.: ").append(fmtPct(sc.gtHighConfAccuracyPct()))
